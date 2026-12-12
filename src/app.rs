@@ -1,0 +1,877 @@
+//! Application state and the actions that change it.
+//!
+//! The UI itself lives in [`crate::ui`]; this module owns the data and the
+//! business rules (loading skins and lyrics, persisting the layout, adding
+//! files to the playlist).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eframe::egui;
+use egui::viewport::{ViewportCommand, ViewportId};
+use egui::{Rect, TextureHandle, Vec2};
+
+use crate::audio::{collect_audio, AudioEngine, PlayMode};
+use crate::dock::{self, DockManager};
+use crate::eq::EqConfig;
+use crate::lyric::{self, Lyric};
+use crate::meta::MetaLoader;
+use crate::skin;
+use crate::skin::Skin;
+use crate::ui::install_chinese_font;
+use crate::ui::spectrum::{SpecParticle, SpectrumStyle};
+use crate::ui::theme::SPECTRUM_BARS;
+
+#[cfg(target_os = "windows")]
+use crate::win32;
+
+
+pub struct LoadedSkin {
+    pub(crate) skin: Skin,
+    pub(crate) background: Option<TextureHandle>,
+    /// Control tag -> list of (rect, texture) so repeated tags (play/pause) both render.
+    pub(crate) controls: Vec<(String, Rect, Option<TextureHandle>)>,
+    pub(crate) bg_size: Vec2,
+    pub(crate) scale: f32,
+}
+
+
+pub struct PlayerApp {
+    pub(crate) engine: Option<AudioEngine>,
+    pub(crate) engine_error: String,
+    pub(crate) playlist: Vec<PathBuf>,
+    pub(crate) status: String,
+    pub(crate) loaded: Option<LoadedSkin>,
+    pub(crate) skin_error: String,
+    /// egui texture cache for ad-hoc images (playlist icons etc.).
+    pub(crate) _tex_cache: HashMap<String, TextureHandle>,
+    pub(crate) show_playlist: bool,
+    pub(crate) show_lyric: bool,
+    pub(crate) show_equalizer: bool,
+    /// Lyrics for the current track (auto-loaded sidecar or manual file).
+    pub(crate) lyric: Option<Lyric>,
+    pub(crate) lyric_status: String,
+    pub(crate) volume: f32,
+    pub(crate) last_current: Option<usize>,
+    /// Movable/snapable panel positions.
+    pub(crate) dock: DockManager,
+    /// Simple equalizer state. Mirrors what the audio engine is running.
+    pub(crate) eq_enabled: bool,
+    pub(crate) eq_bands: [f32; 10],
+    pub(crate) eq_preamp: f32,
+    /// Background scanner for the tags/duration of every playlist track.
+    pub(crate) meta: MetaLoader,
+    /// When the current status message expires.
+    pub(crate) status_until: Option<std::time::Instant>,
+    /// Draw the loaded .skn skin instead of the hand-painted window.
+    pub(crate) skin_mode: bool,
+    /// Programmatic viewport moves queued by dock buttons / frame sync.
+    pub(crate) pending_cmds: Vec<(ViewportId, egui::Pos2)>,
+    /// TTPlayer round logo shown at the left of the main window title bar.
+    pub(crate) logo: Option<TextureHandle>,
+    /// Playlist window "always on top" (pin) toggle.
+    pub(crate) playlist_on_top: bool,
+    /// True while the whole docked group is being dragged as one unit.
+    pub(crate) group_drag: bool,
+    /// Last global pointer position during a group drag (for per-frame delta).
+    pub(crate) drag_prev_ptr: Option<egui::Pos2>,
+    /// Cached (hwnd, width, height) per panel so a window's rounded region is
+    /// only rebuilt when its handle or size changes.
+    pub(crate) win_rgn_cache: [(isize, i32, i32); 4],
+    /// Handle of eframe's invisible root window, once located. Used to keep it
+    /// out of Alt+Tab / the taskbar.
+    pub(crate) host_hwnd: isize,
+    /// True while the child panels are hidden because the main window is
+    /// minimized — they reappear when the main window is restored.
+    pub(crate) panels_hidden_for_min: bool,
+    /// Whether each panel's current OS window was already created with its
+    /// position. eframe re-applies the viewport builder every frame, so a
+    /// builder carrying `.with_position` would continuously reposition the
+    /// window (visible 1-4px jitter on the panels).
+    pub(crate) panel_created: [bool; 4],
+    /// Last time the layout was persisted (periodic autosave).
+    pub(crate) last_layout_save: std::time::Instant,
+    /// Smoothed spectrum magnitudes for the visualizer (0..1 per bar).
+    pub(crate) spec_smooth: [f32; SPECTRUM_BARS],
+    /// Falling peak-hold caps for the `Peaks` style.
+    pub(crate) spec_peaks: [f32; SPECTRUM_BARS],
+    /// Rising embers for the `Particles` style.
+    pub(crate) spec_particles: Vec<SpecParticle>,
+    /// Cheap LCG state for per-frame pseudo-randomness (no rand crate).
+    pub(crate) spec_seed: u32,
+    /// Which spectrum drawing style is active.
+    pub(crate) spec_style: SpectrumStyle,
+    /// Window/taskbar icon (the TTPlayer round logo, 32×32 RGBA).
+    pub(crate) icon: egui::IconData,
+    /// Which panels already received an explicit `ViewportCommand::Icon`
+    /// (the builder icon gets dropped when glutin re-creates the window).
+    pub(crate) icon_sent: [bool; 4],
+    /// hwnd that already got a 32×32 `ICON_BIG` (re-applied if it changes).
+    pub(crate) icon_big_hwnd: [isize; 4],
+}
+
+
+impl PlayerApp {
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        audio_inputs: Vec<PathBuf>,
+        skin_path: Option<PathBuf>,
+    ) -> Self {
+        install_chinese_font(&cc.egui_ctx);
+
+        let (engine, engine_error) = match AudioEngine::new() {
+            Ok(e) => (Some(e), String::new()),
+            Err(e) => (None, e),
+        };
+        let playlist = collect_audio(&audio_inputs);
+        let mut volume = 1.0;
+        if let Some(e) = engine.as_ref() {
+            volume = e.volume();
+        }
+
+        let mut app = Self {
+            engine,
+            engine_error,
+            playlist,
+            status: String::new(),
+            loaded: None,
+            skin_error: String::new(),
+            _tex_cache: HashMap::new(),
+            show_playlist: true,
+            show_lyric: true,
+            show_equalizer: true,
+            lyric: None,
+            lyric_status: String::new(),
+            volume,
+            last_current: None,
+            dock: DockManager::default(),
+            eq_enabled: false,
+            eq_bands: [0.0; 10],
+            eq_preamp: 0.0,
+            meta: MetaLoader::new(),
+            status_until: None,
+            skin_mode: false,
+            pending_cmds: Vec::new(),
+            logo: None,
+            playlist_on_top: false,
+            group_drag: false,
+            drag_prev_ptr: None,
+            win_rgn_cache: [(0, 0, 0); 4],
+            host_hwnd: 0,
+            panels_hidden_for_min: false,
+            panel_created: [false; 4],
+            last_layout_save: std::time::Instant::now(),
+            spec_smooth: [0.0; SPECTRUM_BARS],
+            spec_peaks: [0.0; SPECTRUM_BARS],
+            spec_particles: Vec::new(),
+            spec_seed: 0x1234_5678,
+            spec_style: SpectrumStyle::Bars,
+            icon: egui::IconData {
+                rgba: vec![0u8; 4 * 4 * 4],
+                width: 4,
+                height: 4,
+            },
+            icon_sent: [false; 4],
+            icon_big_hwnd: [0; 4],
+        };
+        // HD icon set: `logo.png` is the 256×256 master (title-bar texture),
+        // `logo_32.png` the dedicated 32×32 render used for the window icon.
+        let logo_img = image::load_from_memory(include_bytes!("../assets/logo.png"))
+            .ok()
+            .map(|im| im.to_rgba8());
+        if let Some(im) = logo_img {
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [im.width() as usize, im.height() as usize],
+                im.as_raw(),
+            );
+            app.logo = Some(cc.egui_ctx.load_texture(
+                "ttp_logo",
+                color,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        // 32×32 window/taskbar icon — taken from the native 32×32 HD render
+        // instead of downscaling the master, so it stays pixel-exact.
+        let small = image::load_from_memory(include_bytes!("../assets/logo_32.png"))
+            .ok()
+            .map(|i| i.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8());
+        if let Some(s) = small {
+            app.icon = egui::IconData {
+                rgba: s.as_raw().clone(),
+                width: 32,
+                height: 32,
+            };
+        }
+        // Initial layout: four panels stacked vertically, like TTPlayer.
+        app.dock.set_pos(dock::MAIN, egui::pos2(40.0, 40.0));
+        app.dock.set_pos(dock::PLAYLIST, egui::pos2(40.0, 300.0));
+        app.dock.set_pos(dock::LYRIC, egui::pos2(40.0, 620.0));
+        app.dock.set_pos(dock::EQUALIZER, egui::pos2(40.0, 800.0));
+        app.set_playlist();
+        // Restore the previous run's window layout (positions / docked state /
+        // which panels are visible / volume) when present.
+        app.load_layout();
+        app.auto_load_lyric();
+        // Auto-start the first track so the spectrum/position are live right
+        // away (the CLI files are an explicit "play this" request).
+        if !app.playlist.is_empty() {
+            if let Some(e) = app.engine.as_mut() {
+                let _ = e.play_at(0);
+            }
+        }
+
+        if let Some(path) = skin_path {
+            if let Err(e) = app.load_skin(&path, &cc.egui_ctx) {
+                app.skin_error = e;
+            }
+        }
+        app
+    }
+
+
+    /// Auto-load a sidecar .lrc next to the current track (TTPlayer behavior).
+    pub(crate) fn auto_load_lyric(&mut self) {
+        let path = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.current_index())
+            .and_then(|i| self.playlist.get(i))
+            .and_then(|p| lyric::find_sidecar(p));
+        match path {
+            Some(p) => match lyric::load(&p) {
+                Ok(l) => {
+                    self.lyric_status = format!(
+                        "歌词: {} ({} 行)",
+                        p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                        l.lines.len()
+                    );
+                    self.lyric = Some(l);
+                }
+                Err(e) => self.lyric_status = format!("歌词加载失败: {e}"),
+            },
+            None => {
+                self.lyric = None;
+                self.lyric_status = "未找到同名 .lrc 歌词".into();
+            }
+        }
+    }
+
+
+    pub(crate) fn pick_lyric(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("LRC lyric", &["lrc"])
+            .pick_file()
+        {
+            match lyric::load(&path) {
+                Ok(l) => {
+                    self.lyric_status = format!("歌词: {} ({} 行)",
+                        path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                        l.lines.len());
+                    self.lyric = Some(l);
+                }
+                Err(e) => self.lyric_status = format!("歌词加载失败: {e}"),
+            }
+        }
+    }
+
+
+    pub(crate) fn set_playlist(&mut self) {
+        if let Some(e) = self.engine.as_mut() {
+            e.set_playlist(self.playlist.clone());
+        }
+        // Read the tags/duration of the new tracks in the background.
+        self.meta.request(&self.playlist);
+    }
+
+    /// Show a short-lived message in the main window.
+    pub(crate) fn notify(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+    }
+
+    /// The status message, if it has not expired yet.
+    pub(crate) fn status_text(&self) -> Option<&str> {
+        match self.status_until {
+            Some(until) if std::time::Instant::now() < until => Some(&self.status),
+            _ => None,
+        }
+    }
+
+    /// Push the equalizer settings into the audio engine.
+    ///
+    /// The engine keeps them in a shared handle, so the change is audible
+    /// immediately — even in the middle of a track.
+    pub(crate) fn apply_eq(&mut self) {
+        let cfg = EqConfig {
+            enabled: self.eq_enabled,
+            bands: self.eq_bands,
+            preamp: self.eq_preamp,
+        };
+        if let Some(e) = self.engine.as_ref() {
+            e.set_eq_config(cfg);
+        }
+    }
+
+    /// Cycle through the play modes (sequential / one / all / shuffle).
+    pub(crate) fn cycle_play_mode(&mut self) -> PlayMode {
+        let mode = self.engine.as_mut().map(|e| e.cycle_mode());
+        let mode = mode.unwrap_or(PlayMode::Sequential);
+        self.notify(format!("播放模式: {}", mode.label()));
+        mode
+    }
+
+    /// Remove one track from the playlist.
+    pub(crate) fn remove_track(&mut self, index: usize) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        let name = self
+            .playlist
+            .get(index)
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.playlist.remove(index);
+        self.set_playlist();
+        self.notify(format!("已移除: {name}"));
+    }
+
+    /// Move a track up (delta = -1) or down (delta = +1).
+    pub(crate) fn move_track(&mut self, index: usize, delta: isize) {
+        let len = self.playlist.len() as isize;
+        let target = index as isize + delta;
+        if target < 0 || target >= len || index >= self.playlist.len() {
+            return;
+        }
+        self.playlist.swap(index, target as usize);
+        self.set_playlist();
+    }
+
+    /// Total duration of the playlist (only counts tracks already probed).
+    pub(crate) fn playlist_duration(&self) -> Option<Duration> {
+        let mut total = Duration::ZERO;
+        let mut known = false;
+        for p in &self.playlist {
+            if let Some(m) = self.meta.get(p) {
+                if let Some(d) = m.duration {
+                    total += d;
+                    known = true;
+                }
+            }
+        }
+        known.then_some(total)
+    }
+
+
+
+    pub(crate) fn load_skin(&mut self, path: &PathBuf, ctx: &egui::Context) -> Result<(), String> {
+        let skin = skin::load(path)?;
+        // Decode the player background.
+        let bg_bytes = skin.player.image.as_deref().and_then(|n| skin.asset(n));
+        let (background, bg_size) = match bg_bytes {
+            Some(bytes) => match image::load_from_memory(bytes).map(|im| im.to_rgba8()) {
+                Ok(im) => {
+                    let size = Vec2::new(im.width() as f32, im.height() as f32);
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [im.width() as usize, im.height() as usize],
+                        im.as_raw(),
+                    );
+                    let tex = ctx.load_texture(
+                        format!("skin_bg_{}", skin.name),
+                        color,
+                        egui::TextureOptions::NEAREST,
+                    );
+                    (Some(tex), size)
+                }
+                Err(_e) => (None, Vec2::new(310.0, 180.0)),
+            },
+            None => (None, Vec2::new(310.0, 180.0)),
+        };
+
+        // Preload control images referenced by the player window.
+        let mut controls = Vec::new();
+        for c in &skin.player.controls {
+            let asset_name = c.image.as_deref().or(c.thumb_image.as_deref());
+            let tex = asset_name
+                .and_then(|n| skin.asset(n))
+                .and_then(|bytes| image::load_from_memory(bytes).ok())
+                .map(|im| {
+                    let im = im.to_rgba8();
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [im.width() as usize, im.height() as usize],
+                        im.as_raw(),
+                    );
+                    ctx.load_texture(
+                        format!("ctl_{}_{}", c.tag, controls.len()),
+                        color,
+                        egui::TextureOptions::NEAREST,
+                    )
+                });
+            if let Some(r) = &c.rect {
+                let rect = Rect::from_min_max(
+                    egui::pos2(r.left as f32, r.top as f32),
+                    egui::pos2(r.right as f32, r.bottom as f32),
+                );
+                controls.push((c.tag.clone(), rect, tex));
+            }
+        }
+
+        self.notify(format!("皮肤已加载: {} (作者 {})", skin.name, skin.author));
+        // Show the skin right away — otherwise the loaded skin stays invisible.
+        self.skin_mode = true;
+        self.loaded = Some(LoadedSkin {
+            skin,
+            background,
+            controls,
+            bg_size,
+            scale: 1.0,
+        });
+        Ok(())
+    }
+
+
+    pub(crate) fn pick_skin(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("TTPlayer skin", &["skn"])
+            .pick_file()
+        {
+            match self.load_skin(&path, ctx) {
+                Ok(()) => self.skin_error.clear(),
+                Err(e) => self.skin_error = e,
+            }
+        }
+    }
+
+
+    pub(crate) fn add_files(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
+            .pick_files();
+        if let Some(files) = picked {
+            let mut added = collect_audio(&files);
+            self.playlist.append(&mut added);
+            self.playlist.sort();
+            self.playlist.dedup();
+            self.set_playlist();
+            let _ = ctx;
+        }
+    }
+
+
+    /// Files dropped onto a panel: append them (audio files or folders), and
+    /// start playing if nothing is loaded yet.
+    pub(crate) fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let mut added = collect_audio(&dropped);
+        if added.is_empty() {
+            self.notify("拖入的文件中没有可识别的音频");
+            return;
+        }
+        let start = self.playlist.len();
+        let idle = self
+            .engine
+            .as_ref()
+            .and_then(|e| e.current_index())
+            .is_none();
+        self.playlist.append(&mut added);
+        self.set_playlist();
+        if idle {
+            if let Some(e) = self.engine.as_mut() {
+                let _ = e.play_at(start);
+            }
+            self.last_current = self.engine.as_ref().and_then(|e| e.current_index());
+            self.auto_load_lyric();
+        }
+    }
+
+
+    /// Handle a click on a skinned control tag.
+    pub(crate) fn control_action(&mut self, tag: &str) {
+        let Some(e) = self.engine.as_mut() else { return; };
+        match tag.to_ascii_lowercase().as_str() {
+            "play" => e.play(),
+            "pause" => e.pause(),
+            "stop" => e.stop(),
+            "prev" | "previous" => {
+                if let Err(err) = e.prev() { self.notify(err); }
+            }
+            "next" => {
+                if let Err(err) = e.next() { self.notify(err); }
+            }
+            "mute" => {
+                let v = if e.volume() > 0.0 { 0.0 } else { 1.0 };
+                e.set_volume(v);
+                self.volume = v;
+            }
+            _ => {}
+        }
+    }
+
+
+    pub(crate) fn reset_layout(&mut self) {
+        self.pending_cmds.extend(self.dock.reset());
+    }
+
+
+    /// Path of the persisted layout file, next to the executable.
+    pub(crate) fn layout_path() -> Option<std::path::PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("tta-player-layout.json")))
+    }
+
+
+    /// Persist the current window layout so the next launch reopens exactly
+    /// where the user left things.
+    pub(crate) fn save_layout(&self) {
+        let Some(path) = Self::layout_path() else { return };
+        let (pos, docked) = self.dock.snapshot();
+        let data = serde_json::json!({
+            "pos": pos.map(|p| p.map(|c| [c.x, c.y])),
+            "docked": docked,
+            "show_playlist": self.show_playlist,
+            "show_lyric": self.show_lyric,
+            "show_equalizer": self.show_equalizer,
+            "volume": self.volume,
+            "spec_style": self.spec_style.label(),
+            "eq_enabled": self.eq_enabled,
+            "eq_bands": self.eq_bands,
+            "eq_preamp": self.eq_preamp,
+            "play_mode": self.engine.as_ref().map(|e| e.mode().label()).unwrap_or("顺序"),
+        });
+        if let Ok(text) = serde_json::to_string(&data) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+
+    /// Restore a layout saved by a previous run (no-op if absent/corrupt).
+    pub(crate) fn load_layout(&mut self) {
+        let Some(path) = Self::layout_path() else { return };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+        let mut pos: [Option<egui::Pos2>; dock::N_PANELS] = [None; dock::N_PANELS];
+        let mut docked = [true; dock::N_PANELS];
+        if let Some(list) = v.get("pos").and_then(|p| p.as_array()) {
+            for (i, item) in list.iter().enumerate() {
+                if i >= dock::N_PANELS {
+                    break;
+                }
+                if let Some(pair) = item.as_array() {
+                    let (Some(x), Some(y)) = (
+                        pair.first().and_then(|c| c.as_f64()),
+                        pair.get(1).and_then(|c| c.as_f64()),
+                    ) else {
+                        continue;
+                    };
+                    pos[i] = Some(egui::pos2(
+                        // Clamp restored positions into a sane on-screen range:
+                        // a stale file (or two instances fighting over the
+                        // same title-based window maintenance) can otherwise
+                        // park a window thousands of points off-screen.
+                        (x as f32).clamp(0.0, 1800.0),
+                        (y as f32).clamp(0.0, 1000.0),
+                    ));
+                }
+            }
+        }
+        if let Some(list) = v.get("docked").and_then(|p| p.as_array()) {
+            for (i, item) in list.iter().enumerate() {
+                if i < dock::N_PANELS {
+                    docked[i] = item.as_bool().unwrap_or(true);
+                }
+            }
+        }
+        self.show_playlist = v
+            .get("show_playlist")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(self.show_playlist);
+        self.show_lyric = v
+            .get("show_lyric")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(self.show_lyric);
+        self.show_equalizer = v
+            .get("show_equalizer")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(self.show_equalizer);
+        self.volume = v.get("volume").and_then(|n| n.as_f64()).unwrap_or(1.0) as f32;
+        if let Some(label) = v.get("spec_style").and_then(|s| s.as_str()) {
+            if let Some(s) = SpectrumStyle::from_label(label) {
+                self.spec_style = s;
+            }
+        }
+        self.eq_enabled = v
+            .get("eq_enabled")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(self.eq_enabled);
+        if let Some(list) = v.get("eq_bands").and_then(|b| b.as_array()) {
+            for (i, item) in list.iter().enumerate() {
+                if i >= self.eq_bands.len() {
+                    break;
+                }
+                if let Some(g) = item.as_f64() {
+                    self.eq_bands[i] = (g as f32).clamp(-12.0, 12.0);
+                }
+            }
+        }
+        if let Some(g) = v.get("eq_preamp").and_then(|n| n.as_f64()) {
+            self.eq_preamp = (g as f32).clamp(-12.0, 12.0);
+        }
+        self.dock.restore(&pos, &docked);
+        if let Some(e) = self.engine.as_mut() {
+            e.set_volume(self.volume);
+            if let Some(label) = v.get("play_mode").and_then(|s| s.as_str()) {
+                if let Some(m) = PlayMode::ALL.iter().copied().find(|m| m.label() == label) {
+                    e.set_mode(m);
+                }
+            }
+        }
+        // The restored curve must reach the audio engine.
+        self.apply_eq();
+        self.status = String::new();
+    }
+
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn apply_rounded_regions(&mut self, ctx: &egui::Context) {
+        // 1) Collect handles + rects for all panels.
+        let mut win: [(win32::HWND, i32, i32, i32, i32); 4] =
+            [(std::ptr::null_mut(), 0, 0, 0, 0); 4];
+        for (i, title) in dock::PANEL_TITLES.iter().enumerate() {
+            let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let hwnd = unsafe { win32::FindWindowW(std::ptr::null(), wide.as_ptr()) };
+            if hwnd.is_null() {
+                continue;
+            }
+            let mut rc = win32::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { win32::GetWindowRect(hwnd, &mut rc) } != 0 {
+                win[i] = (hwnd, rc.left, rc.top, rc.right, rc.bottom);
+            }
+        }
+
+        let radius = (8.0 * ctx.pixels_per_point()).round() as i32;
+        for i in 0..4 {
+            let (hwnd, x0, y0, x1, y1) = win[i];
+            if hwnd.is_null() {
+                continue;
+            }
+            let (w, h) = (x1 - x0, y1 - y0);
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            // One-time 32×32 taskbar big icon for the MAIN window only (and
+            // re-apply if the hwnd changed). Child panels stay icon-less.
+            if i == dock::MAIN && self.icon_big_hwnd[i] != hwnd as isize {
+                win32::install_big_icon(hwnd);
+                self.icon_big_hwnd[i] = hwnd as isize;
+            }
+            // Kill the native caption bit so Windows never draws its own
+            // light-blue title bar over ours (see `strip_native_caption`).
+            // Cheap to check every frame, and it re-applies if winit/eframe
+            // ever restores the style.
+            if win32::strip_native_caption(hwnd) {
+                self.win_rgn_cache[i] = (0, 0, 0);
+            }
+            // Child panels are part of the one app: keep them out of the
+            // taskbar / Alt+Tab so only the main window shows up there.
+            if i != dock::MAIN {
+                win32::make_tool_window(hwnd);
+            }
+            let key = (hwnd as isize, w, h);
+            if self.win_rgn_cache[i] == key {
+                continue;
+            }
+            unsafe {
+                let rgn = win32::CreateRoundRectRgn(0, 0, w + 1, h + 1, 2 * radius, 2 * radius);
+                if !rgn.is_null() && win32::SetWindowRgn(hwnd, rgn, 1) != 0 {
+                    self.win_rgn_cache[i] = key;
+                }
+            }
+        }
+
+        // eframe's root viewport is a 1×1 invisible host that just keeps the
+        // event loop alive — hide it from Alt+Tab / the taskbar as well, so the
+        // switcher shows exactly one app window.
+        if self.host_hwnd == 0 {
+            let title: Vec<u16> = "TT Player — Rust (host)"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = unsafe { win32::FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !h.is_null() {
+                self.host_hwnd = h as isize;
+            }
+        }
+        if self.host_hwnd != 0 {
+            win32::make_tool_window(self.host_hwnd as win32::HWND);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub(crate) fn apply_rounded_regions(&mut self, _ctx: &egui::Context) {}
+
+
+}
+
+
+impl eframe::App for PlayerApp {
+    /// Fully transparent host so only the four floating panels are visible —
+    /// there is no outer container rectangle, matching the original player.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Pick up the tags/duration the background scanner found.
+        self.meta.poll();
+
+        // Auto-advance when the current track finishes (honours the play mode).
+        if let Some(e) = self.engine.as_mut() {
+            if e.is_finished() {
+                let _ = e.on_track_finished();
+            }
+            // Messages the engine wants to show (e.g. a failed seek).
+            let notices = e.take_notices();
+            if !notices.is_empty() {
+                let first = notices[0].clone();
+                self.notify(first);
+            }
+        }
+
+        // Sync panel positions (returns OuterPosition commands), plus any
+        // commands queued by dock buttons since last frame. Apply BEFORE the
+        // viewports are shown so the OS moves them this frame.
+        let mut cmds = self.dock.begin_frame(ctx, self.group_drag);
+        cmds.append(&mut self.pending_cmds);
+        dock::DockManager::apply_commands(ctx, &cmds);
+
+        // Only the MAIN window carries the app icon — the child panels are
+        // meant to be plain, logo-less panels like the original.
+        {
+            let vp = dock::viewport_id(dock::MAIN);
+            let exists = ctx.input(|inp| {
+                inp.raw.viewports.get(&vp).and_then(|v| v.outer_rect).is_some()
+            });
+            if !exists {
+                self.icon_sent[dock::MAIN] = false;
+            } else if !self.icon_sent[dock::MAIN] {
+                ctx.send_viewport_cmd_to(
+                    vp,
+                    ViewportCommand::Icon(Some(Arc::new(self.icon.clone()))),
+                );
+                self.icon_sent[dock::MAIN] = true;
+            }
+        }
+
+        // Group minimize: while the main window is minimized (from its own —
+        // button or the taskbar) keep the visible child panels hidden; when it
+        // is back, keep them shown. Idempotent every frame — cheap, and it
+        // self-heals if anything re-shows a panel.
+        //
+        // Done with raw ShowWindow instead of `ViewportCommand::Visible`,
+        // which did not stick for the immediate viewports.
+        {
+            let main_min = ctx.input(|i| {
+                i.raw
+                    .viewports
+                    .get(&dock::viewport_id(dock::MAIN))
+                    .and_then(|v| v.minimized)
+                    .unwrap_or(false)
+            });
+            if main_min != self.panels_hidden_for_min || main_min {
+                let titles: [(usize, &str, bool); 3] = [
+                    (dock::PLAYLIST, "播放列表", self.show_playlist),
+                    (dock::LYRIC, "歌词秀", self.show_lyric),
+                    (dock::EQUALIZER, "均衡器", self.show_equalizer),
+                ];
+                for (_, title, show) in titles {
+                    if !show {
+                        continue;
+                    }
+                    let hwnd = win32::find_panel(title);
+                    if !hwnd.is_null() {
+                        win32::set_window_shown(hwnd, !main_min);
+                    }
+                }
+                self.panels_hidden_for_min = main_min;
+            }
+        }
+
+        // ---- Panel 1: main player (independent native window) ----
+        // Restore the saved position on (re)creation, like the child panels —
+        // `initial_pos` is only the fallback when nothing was restored.
+        let main_init = self
+            .dock
+            .last_pos(dock::MAIN)
+            .unwrap_or_else(|| self.dock.initial_pos(dock::MAIN));
+        self.show_main_viewport(ctx, main_init);
+
+        // Panels that are currently hidden have no OS window: the next time
+        // they are shown it is a fresh window, which needs its position again
+        // (at the dock's remembered spot).
+        if !self.show_playlist {
+            self.panel_created[dock::PLAYLIST] = false;
+        }
+        if !self.show_lyric {
+            self.panel_created[dock::LYRIC] = false;
+        }
+        if !self.show_equalizer {
+            self.panel_created[dock::EQUALIZER] = false;
+        }
+
+        // ---- Panels 2-4 ----
+        // Re-opened panels appear where the user last moved them (the dock
+        // keeps the last known on-screen position while a panel is hidden),
+        // falling back to the default stacked spot only if never shown.
+        let panel_init = |dock: &DockManager, index: usize| {
+            dock.last_pos(index).unwrap_or_else(|| dock.initial_pos(index))
+        };
+        if self.show_playlist {
+            let init = panel_init(&self.dock, dock::PLAYLIST);
+            self.show_playlist_viewport(ctx, init);
+        }
+
+        if self.show_lyric {
+            let init = panel_init(&self.dock, dock::LYRIC);
+            self.show_lyric_viewport(ctx, init);
+        }
+
+        if self.show_equalizer {
+            let init = panel_init(&self.dock, dock::EQUALIZER);
+            self.show_equalizer_viewport(ctx, init);
+        }
+
+        // Track changes: auto-load the new track's sidecar lyrics.
+        let cur = self.engine.as_ref().and_then(|e| e.current_index());
+        if cur != self.last_current {
+            self.last_current = cur;
+            self.auto_load_lyric();
+        }
+
+        // Round the OS windows (corners become truly see-through).
+        self.apply_rounded_regions(ctx);
+
+        // Periodic layout autosave (also saved on main-window close), so a
+        // hard kill still resumes roughly where the user left things.
+        if self.last_layout_save.elapsed() >= std::time::Duration::from_secs(5) {
+            self.last_layout_save = std::time::Instant::now();
+            self.save_layout();
+        }
+
+        // Keep the app ticking at ~30fps. The event loop otherwise goes
+        // dormant when nothing happens, and then the group-minimize sync (and
+        // the moving clock / spectrum) would only wake on mouse events.
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}

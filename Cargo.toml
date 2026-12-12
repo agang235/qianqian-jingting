@@ -2,7 +2,7 @@
 name = "tta-player"
 version = "0.1.0"
 edition = "2021"
-description = "A minimal TTPlayer-style music player in Rust, with .skn skin support"
+description = "A TTPlayer-style music player in Rust: real DSP equalizer, track tags, docking windows and .skn skin support"
 
 [dependencies]
 rodio = "0.20"

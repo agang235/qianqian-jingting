@@ -1,6 +1,10 @@
 //! Playback engine built on rodio. Handles local audio files, a playlist,
-//! play/pause/stop, next/previous, seeking and volume. Duration is probed
-//! offline with symphonia so the progress bar has a known length.
+//! play/pause/stop, next/previous, seeking and volume.
+//!
+//! The sample chain is `decoder → equalizer → spectrum tap → speakers`, so the
+//! visualiser reacts to exactly what is heard. Position comes from rodio's own
+//! sink clock (`Sink::get_pos`), not a wall clock, so it never drifts and it
+//! freezes correctly while paused.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -10,10 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+
+use crate::eq::{EqConfig, EqShared, EqSource};
+use crate::meta::{self, TrackMeta};
 
 /// Shared mono tap of the samples going to the speakers, used to drive the
 /// spectrum visualisation. The audio thread pushes, the UI thread snapshots.
@@ -91,6 +94,57 @@ where
     fn total_duration(&self) -> Option<Duration> {
         self.inner.total_duration()
     }
+    fn try_seek(&mut self, to: Duration) -> Result<(), rodio::source::SeekError> {
+        self.inner.try_seek(to)
+    }
+}
+
+/// How the player advances when a track ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayMode {
+    /// Play through the list once, then stop.
+    Sequential,
+    /// Repeat the current track forever.
+    LoopOne,
+    /// Wrap around to the first track at the end of the list.
+    LoopAll,
+    /// Pick tracks at random.
+    Shuffle,
+}
+
+impl PlayMode {
+    pub const ALL: [PlayMode; 4] = [
+        PlayMode::Sequential,
+        PlayMode::LoopOne,
+        PlayMode::LoopAll,
+        PlayMode::Shuffle,
+    ];
+
+    /// Short label for the UI button.
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayMode::Sequential => "顺序",
+            PlayMode::LoopOne => "单曲",
+            PlayMode::LoopAll => "列表",
+            PlayMode::Shuffle => "随机",
+        }
+    }
+
+    /// Longer description, used as a tooltip.
+    pub fn hint(self) -> &'static str {
+        match self {
+            PlayMode::Sequential => "顺序播放：播完最后一首停止",
+            PlayMode::LoopOne => "单曲循环：重复当前这首",
+            PlayMode::LoopAll => "列表循环：播完最后一首回到第一首",
+            PlayMode::Shuffle => "随机播放：随机挑选下一首",
+        }
+    }
+
+    /// The next mode in the cycle (the UI button steps through them).
+    pub fn next(self) -> PlayMode {
+        let i = PlayMode::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        PlayMode::ALL[(i + 1) % PlayMode::ALL.len()]
+    }
 }
 
 pub struct AudioEngine {
@@ -100,19 +154,37 @@ pub struct AudioEngine {
     playlist: Vec<PathBuf>,
     current: Option<usize>,
     volume: f32,
-    /// Wall-clock anchor for the current track's playback position.
-    position_base: Duration,
-    position_anchor: Option<std::time::Instant>,
     paused: bool,
+    /// Position captured at the moment of pausing.
+    ///
+    /// rodio applies a pause on its next 5 ms tick, so the sink clock keeps
+    /// ticking for a few milliseconds after `pause()` returns. Freezing the
+    /// value here keeps the displayed position perfectly still while paused.
+    paused_at: Option<Duration>,
+    /// True after an explicit stop — distinguishes "user stopped" from
+    /// "the track ended", which look identical to the sink.
+    stopped: bool,
     duration: Option<Duration>,
+    /// Tags of the current track.
+    current_meta: TrackMeta,
     /// Mono sample tap for the spectrum display.
     spectrum: SpectrumTap,
     /// Sample rate of the currently loaded track (for FFT bin mapping).
     sample_rate: u32,
+    /// Shared equalizer settings (written by the UI, read by the audio thread).
+    eq: Arc<EqShared>,
+    /// How to advance when a track ends.
+    mode: PlayMode,
+    /// xorshift64* state for shuffle mode.
+    rng: u64,
+    /// Messages the engine wants to show the user (drained by the UI).
+    notices: Vec<String>,
 }
 
 /// Extensions we attempt to open. rodio/symphonia decide what is actually supported.
-pub const AUDIO_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "wma", "opus"];
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "wma", "opus", "aiff", "aif", "webm",
+];
 
 pub fn is_audio(path: &Path) -> bool {
     path.extension()
@@ -132,12 +204,17 @@ impl AudioEngine {
             playlist: Vec::new(),
             current: None,
             volume: 1.0,
-            position_base: Duration::ZERO,
-            position_anchor: None,
             paused: false,
+            paused_at: None,
+            stopped: false,
             duration: None,
+            current_meta: TrackMeta::default(),
             spectrum: SpectrumTap::new(),
             sample_rate: 44100,
+            eq: Arc::new(EqShared::new(EqConfig::default())),
+            mode: PlayMode::Sequential,
+            rng: seed_rng(),
+            notices: Vec::new(),
         })
     }
 
@@ -159,9 +236,13 @@ impl AudioEngine {
         if self.current.map(|i| i >= self.playlist.len()).unwrap_or(true) {
             self.current = if self.playlist.is_empty() { None } else { Some(0) };
             self.sink.clear();
+            self.duration = None;
+            self.current_meta = TrackMeta::default();
+            self.stopped = true;
         }
     }
 
+    #[allow(dead_code)] // used by the integration tests
     pub fn playlist(&self) -> &[PathBuf] {
         &self.playlist
     }
@@ -170,12 +251,21 @@ impl AudioEngine {
         self.current
     }
 
+    /// Title of the current track (tag title, else the file name).
+    #[allow(dead_code)] // used by the integration tests
     pub fn current_title(&self) -> String {
-        self.current
-            .and_then(|i| self.playlist.get(i))
-            .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "(no track)".into())
+        match self.current.and_then(|i| self.playlist.get(i)) {
+            Some(path) => self.current_meta.display_title(path),
+            None => "(no track)".into(),
+        }
+    }
+
+    /// "Artist — Title" of the current track.
+    pub fn current_line(&self) -> String {
+        match self.current.and_then(|i| self.playlist.get(i)) {
+            Some(path) => self.current_meta.display_line(path),
+            None => "(no track)".into(),
+        }
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -186,8 +276,10 @@ impl AudioEngine {
         self.paused
     }
 
+    /// True once the current track played to its end. A user-initiated stop is
+    /// *not* a finished track, which is why the `stopped` flag exists.
     pub fn is_finished(&self) -> bool {
-        self.sink.empty() && self.duration.is_some()
+        !self.stopped && self.duration.is_some() && self.sink.empty()
     }
 
     pub fn volume(&self) -> f32 {
@@ -199,13 +291,51 @@ impl AudioEngine {
         self.sink.set_volume(self.volume);
     }
 
-    /// Current playback position, derived from wall clock so it is cheap to poll.
+    /// Playback position, taken from rodio's own sink clock. It advances with
+    /// the audio and freezes while paused — no wall-clock drift.
     pub fn position(&self) -> Duration {
-        if self.paused || self.position_anchor.is_none() {
-            self.position_base
+        if self.paused {
+            self.paused_at.unwrap_or(Duration::ZERO)
         } else {
-            self.position_base + self.position_anchor.unwrap().elapsed()
+            self.sink.get_pos()
         }
+    }
+
+    /// The current play mode.
+    pub fn mode(&self) -> PlayMode {
+        self.mode
+    }
+
+    /// Switch the play mode.
+    pub fn set_mode(&mut self, mode: PlayMode) {
+        self.mode = mode;
+    }
+
+    /// Cycle to the next play mode.
+    pub fn cycle_mode(&mut self) -> PlayMode {
+        self.mode = self.mode.next();
+        self.mode
+    }
+
+    /// Apply new equalizer settings (takes effect immediately, even while
+    /// a track is playing).
+    pub fn set_eq_config(&self, cfg: EqConfig) {
+        self.eq.set(cfg);
+    }
+
+    /// The equalizer settings the engine is currently running.
+    #[allow(dead_code)] // used by the integration tests
+    pub fn eq_config(&self) -> EqConfig {
+        self.eq.config()
+    }
+
+    /// Take the messages the engine wants to show the user.
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn notice(&mut self, msg: impl Into<String>) {
+        self.notices.push(msg.into());
     }
 
     /// Start playing the track at `index` from the beginning.
@@ -214,29 +344,36 @@ impl AudioEngine {
             self.sink.clear();
             self.current = None;
             self.duration = None;
+            self.current_meta = TrackMeta::default();
+            self.stopped = true;
             return Ok(());
         }
         let path = self.playlist[index].clone();
-        let file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file = File::open(&path).map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
         let decoder = Decoder::new(BufReader::new(file))
-            .map_err(|e| format!("decode {}: {e}", path.display()))?;
+            .map_err(|e| format!("解码 {} 失败: {e}", path.display()))?;
         self.sample_rate = decoder.sample_rate();
         let channels = decoder.channels();
+        let converted = decoder.convert_samples::<f32>();
+        let equalised = EqSource::new(converted, self.eq.clone());
         let tapped = TapSource {
-            inner: decoder.convert_samples::<f32>(),
+            inner: equalised,
             tap: self.spectrum.clone(),
             channels,
             acc: 0.0,
             acc_n: 0,
         };
-        self.duration = probe_duration(&path);
+        // One pass over the file gives both the tags and the duration.
+        let meta = meta::probe(&path);
+        self.duration = meta.duration;
+        self.current_meta = meta;
         self.sink.clear();
         self.sink.append(tapped);
         self.sink.play();
         self.current = Some(index);
-        self.position_base = Duration::ZERO;
-        self.position_anchor = Some(std::time::Instant::now());
         self.paused = false;
+        self.paused_at = None;
+        self.stopped = false;
         Ok(())
     }
 
@@ -246,77 +383,82 @@ impl AudioEngine {
         }
         if self.sink.empty() {
             let idx = self.current.unwrap_or(0);
-            let _ = self.play_at(idx);
+            if let Err(e) = self.play_at(idx) {
+                self.notice(e);
+            }
             return;
         }
         if self.paused {
             self.sink.play();
             self.paused = false;
-            // Resume the wall-clock anchor.
-            self.position_anchor = Some(std::time::Instant::now());
+            self.paused_at = None;
         }
     }
 
     pub fn pause(&mut self) {
-        if !self.paused && self.position_anchor.is_some() {
-            self.position_base = self.position();
-            self.position_anchor = None;
+        if !self.paused {
             self.paused = true;
+            self.paused_at = Some(self.sink.get_pos());
             self.sink.pause();
         }
     }
 
     pub fn toggle(&mut self) {
-        if self.paused || self.sink.empty() { self.play(); } else { self.pause(); }
+        if self.paused || self.sink.empty() {
+            self.play();
+        } else {
+            self.pause();
+        }
     }
 
     pub fn stop(&mut self) {
         self.sink.clear();
-        self.position_base = Duration::ZERO;
-        self.position_anchor = None;
         self.paused = false;
+        self.paused_at = None;
+        // Remember that the user stopped: the sink looks empty either way.
+        self.stopped = true;
     }
 
-    /// Seek by rebuilding the decoder and jumping ahead. Accurate enough for a
-    /// UI scrubber. Formats that do not support seeking fall back to full start.
+    /// Seek to `target`. rodio forwards the seek down to the decoder, so
+    /// formats that support it jump precisely; the rest report an error the
+    /// user can see.
     pub fn seek(&mut self, target: Duration) -> Result<(), String> {
-        let Some(idx) = self.current else { return Ok(()); };
-        let path = self.playlist[idx].clone();
-        let file = File::open(&path).map_err(|e| format!("open: {e}"))?;
-        let mut decoder = Decoder::new(BufReader::new(file)).map_err(|e| format!("decode: {e}"))?;
-        let mut applied = Duration::ZERO;
-        if target > Duration::ZERO {
-            match decoder.try_seek(target) {
-                Ok(()) => applied = target,
-                Err(_) => self.status_note("此格式不支持拖动定位"),
+        if self.current.is_none() {
+            return Ok(());
+        }
+        let max = self.duration.unwrap_or(Duration::MAX);
+        let target = target.min(max);
+        match self.sink.try_seek(target) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = match e {
+                    rodio::source::SeekError::NotSupported { .. } => "此格式不支持拖动定位".to_string(),
+                    rodio::source::SeekError::Other(m) => format!("定位失败: {m}"),
+                    _ => "定位失败".to_string(),
+                };
+                self.notice(msg.clone());
+                Err(msg)
             }
         }
-        self.sink.clear();
-        let sr = decoder.sample_rate();
-        let channels = decoder.channels();
-        self.sample_rate = sr;
-        let tapped = TapSource {
-            inner: decoder.convert_samples::<f32>(),
-            tap: self.spectrum.clone(),
-            channels,
-            acc: 0.0,
-            acc_n: 0,
+    }
+
+    /// Jump forward/backward by `delta_secs` (negative = backwards).
+    pub fn nudge(&mut self, delta_secs: f32) -> Result<(), String> {
+        let delta = Duration::from_secs_f64(delta_secs.abs() as f64);
+        let target = if delta_secs < 0.0 {
+            self.position().saturating_sub(delta)
+        } else {
+            self.position() + delta
         };
-        self.sink.append(tapped);
-        self.sink.play();
-        self.position_base = applied;
-        self.position_anchor = Some(std::time::Instant::now());
-        self.paused = false;
-        Ok(())
+        self.seek(target)
     }
 
-    fn status_note(&self, _s: &str) {
-        // Engine has no UI channel; seeking failures are non-fatal and reported
-        // through the returned playback state. Kept as a hook for future logging.
-    }
-
+    /// Advance to the next track (user action — always moves on, even in
+    /// single-track loop mode).
     pub fn next(&mut self) -> Result<(), String> {
-        if self.playlist.is_empty() { return Ok(()); }
+        if self.playlist.is_empty() {
+            return Ok(());
+        }
         let idx = match self.current {
             Some(i) => (i + 1) % self.playlist.len(),
             None => 0,
@@ -324,8 +466,11 @@ impl AudioEngine {
         self.play_at(idx)
     }
 
+    /// Jump to the previous track.
     pub fn prev(&mut self) -> Result<(), String> {
-        if self.playlist.is_empty() { return Ok(()); }
+        if self.playlist.is_empty() {
+            return Ok(());
+        }
         let idx = match self.current {
             Some(0) => self.playlist.len() - 1,
             Some(i) => i - 1,
@@ -333,25 +478,65 @@ impl AudioEngine {
         };
         self.play_at(idx)
     }
+
+    /// Called when the current track reached its end. Honours the play mode.
+    pub fn on_track_finished(&mut self) -> Result<(), String> {
+        if self.playlist.is_empty() {
+            return Ok(());
+        }
+        let Some(cur) = self.current else { return Ok(()) };
+        match self.mode {
+            PlayMode::LoopOne => self.play_at(cur),
+            PlayMode::Sequential => {
+                if cur + 1 >= self.playlist.len() {
+                    self.stop();
+                    Ok(())
+                } else {
+                    self.play_at(cur + 1)
+                }
+            }
+            PlayMode::LoopAll => self.play_at((cur + 1) % self.playlist.len()),
+            PlayMode::Shuffle => {
+                let idx = self.random_other_than(cur);
+                self.play_at(idx)
+            }
+        }
+    }
+
+    /// Pick a random index that is not `current` (unless the list has one
+    /// track only).
+    fn random_other_than(&mut self, current: usize) -> usize {
+        let len = self.playlist.len();
+        if len <= 1 {
+            return current;
+        }
+        for _ in 0..16 {
+            let r = (self.next_random() % len as u64) as usize;
+            if r != current {
+                return r;
+            }
+        }
+        (current + 1) % len
+    }
+
+    fn next_random(&mut self) -> u64 {
+        // xorshift64*
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
 }
 
-/// Read container metadata for the track duration without decoding audio.
-fn probe_duration(path: &Path) -> Option<Duration> {
-    let file = File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        hint.with_extension(ext);
-    }
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
-        .ok()?;
-    let format = probed.format;
-    let track = format.default_track()?;
-    let time_base = track.codec_params.time_base?;
-    let n_frames = track.codec_params.n_frames?;
-    let ts = time_base.calc_time(n_frames);
-    Some(Duration::from_secs_f64(ts.seconds as f64 + ts.frac))
+/// Seed the shuffle generator from the wall clock.
+fn seed_rng() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    nanos | 1
 }
 
 /// Recursively collect audio files from a list of files and/or directories.
@@ -369,6 +554,7 @@ pub fn collect_audio(inputs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 

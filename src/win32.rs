@@ -1,0 +1,236 @@
+//! Win32 integration: genuinely rounded, see-through panel windows.
+//!
+//! The four panels are separate OS windows, but glow's GL config does not
+//! support an alpha channel here, so `with_transparent` is silently ignored
+//! and each window paints an opaque black rectangle. `SetWindowRgn` clips
+//! the window shape to a rounded rectangle at the OS level — the clipped
+//! corners are then genuinely see-through (desktop shows), no GL alpha needed.
+
+use std::ffi::c_void;
+
+pub type HWND = *mut c_void;
+
+#[repr(C)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// `GetWindowLongPtrW` index for the window style bits.
+pub const GWL_STYLE: i32 = -16;
+/// `GetWindowLongPtrW` index for the extended style bits.
+pub const GWL_EXSTYLE: i32 = -20;
+/// `WS_EX_TOOLWINDOW`: keeps a window out of the taskbar and Alt+Tab.
+pub const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+/// `WS_EX_APPWINDOW`: forces a window *into* the taskbar/Alt+Tab, and it
+/// wins over `WS_EX_TOOLWINDOW`.
+pub const WS_EX_APPWINDOW: isize = 0x0004_0000;
+/// `WS_CAPTION` = `WS_BORDER | WS_DLGFRAME`.
+pub const WS_CAPTION: isize = 0x00C0_0000;
+/// `SetWindowPos` flags: frame changed, no move / no size / no z-order.
+pub const SWP_FRAME_ONLY: u32 = 0x0020 | 0x0001 | 0x0002 | 0x0004;
+
+#[link(name = "user32")]
+extern "system" {
+    pub fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
+    pub fn SetWindowRgn(hwnd: HWND, hrgn: *mut c_void, redraw: i32) -> i32;
+    pub fn GetWindowRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+    pub fn ShowWindow(hwnd: HWND, command: i32) -> i32;
+    pub fn SetWindowPos(
+        hwnd: HWND,
+        after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    pub fn CreateIconFromResourceEx(
+        res_bits: *const u8,
+        res_size: u32,
+        is_icon: i32,
+        version: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> *mut c_void;
+    pub fn SendMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
+}
+
+/// Set a 32×32 `ICON_BIG` from the embedded .ico so the taskbar shows a
+/// crisp logo (winit only fills in the 16px `ICON_SMALL`).
+///
+/// `CreateIconFromResourceEx` expects a raw **DIB** icon resource
+/// (BITMAPINFOHEADER + XOR mask + AND mask), *not* a PNG-compressed
+/// `.ico` entry — so `assets/logo.ico` must keep its DIB payloads.
+pub fn install_big_icon(hwnd: HWND) {
+    const ICO: &[u8] = include_bytes!("../assets/logo.ico");
+    if ICO.len() < 6 {
+        return;
+    }
+    let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+    let mut chosen: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let e = 6 + i * 16;
+        if e + 16 > ICO.len() {
+            break;
+        }
+        let w = ICO[e] as u32;
+        let bytes =
+            u32::from_le_bytes([ICO[e + 8], ICO[e + 9], ICO[e + 10], ICO[e + 11]]) as usize;
+        let off =
+            u32::from_le_bytes([ICO[e + 12], ICO[e + 13], ICO[e + 14], ICO[e + 15]]) as usize;
+        if bytes == 0 || off + bytes > ICO.len() {
+            continue;
+        }
+        if w == 32 {
+            chosen = Some((off, bytes));
+            break;
+        }
+        if chosen.is_none() {
+            chosen = Some((off, bytes));
+        }
+    }
+    let Some((off, bytes)) = chosen else { return };
+    unsafe {
+        let hicon = CreateIconFromResourceEx(
+            ICO[off..].as_ptr(),
+            bytes as u32,
+            1,          // fIcon
+            0x0003_0000, // version 3
+            32,
+            32,
+            0,
+        );
+        if !hicon.is_null() {
+            // WM_SETICON, ICON_BIG. Ownership of the HICON stays with us,
+            // which is fine — it lives for the whole process.
+            SendMessageW(hwnd, 0x0080, 1, hicon as isize);
+        }
+    }
+}
+
+/// winit keeps `WS_CAPTION` on undecorated-but-resizable windows (it is how
+/// it keeps the drop shadow / edge resizing). With that bit set Windows
+/// sometimes paints *its own* caption — a light-blue bar with the window
+/// title — over our self-drawn title bar, which is exactly the "flicker at
+/// the top of the main window". Clearing the bit stops it. Returns true when
+/// the style actually changed (the caller must then redo the rounded
+/// region, because a frame change rebuilds the non-client area).
+pub fn strip_native_caption(hwnd: HWND) -> bool {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if style & WS_CAPTION == 0 {
+            return false;
+        }
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !WS_CAPTION);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAME_ONLY,
+        );
+        true
+    }
+}
+
+/// Mark a window as a tool window so Windows leaves it out of the taskbar
+/// and the Alt+Tab switcher. The four panels are one logical application,
+/// so only the main window should show up there.
+///
+/// `WS_EX_APPWINDOW` must be cleared as well: winit sets it on every
+/// viewport (so each would get its own taskbar button), and it overrides
+/// `WS_EX_TOOLWINDOW`. Returns true when the style actually changed.
+pub fn make_tool_window(hwnd: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if want == ex {
+            return false;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAME_ONLY);
+        true
+    }
+}
+
+/// Find a panel window by its exact title (the titles are unique).
+pub fn find_panel(title: &str) -> HWND {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
+}
+
+/// Show/hide a window without changing its z-order or stealing focus.
+pub fn set_window_shown(hwnd: HWND, shown: bool) {
+    // SW_HIDE = 0, SW_SHOWNA = 8 (show-no-activate).
+    unsafe {
+        ShowWindow(hwnd, if shown { 8 } else { 0 });
+    }
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    pub fn CreateRoundRectRgn(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        ellipse_w: i32,
+        ellipse_h: i32,
+    ) -> *mut c_void;
+}
+
+
+
+
+/// Move panels synchronously at the OS level (Windows only).
+///
+/// eframe's child-viewport `OuterPosition` pipeline can defer a move by one
+/// frame — or accumulate it until well after the pointer is released — which
+/// made the docked panels visibly chase (and sometimes "ghost-move" behind)
+/// the main window during a whole-group drag. Calling `SetWindowPos` on the
+/// four HWNDs back-to-back moves them in one synchronous batch: the OS applies
+/// all of them within microseconds, so the group behaves like a rigid body.
+///
+/// Positions are logical egui points; they are converted to physical pixels
+/// with `ppp` (they are already quantised onto the physical grid by
+/// `DockManager::translate_group`).
+#[cfg(target_os = "windows")]
+pub fn move_panels_win32(cmds: &[(ViewportId, egui::Pos2)], ppp: f32) {
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    for (id, p) in cmds {
+        let Some(idx) = (0..dock::N_PANELS).find(|&i| dock::viewport_id(i) == *id) else {
+            continue;
+        };
+        let hwnd = find_panel(dock::PANEL_TITLES[idx]);
+        if hwnd.is_null() {
+            continue;
+        }
+        let x = (p.x * ppp).round() as i32;
+        let y = (p.y * ppp).round() as i32;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+use egui::viewport::ViewportId;
+
+use crate::dock;

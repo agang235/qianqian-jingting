@@ -12,10 +12,15 @@ use std::thread;
 use std::time::Duration;
 
 // The engine lives in the binary crate; include it as a module for testing.
+#[path = "../src/eq.rs"]
+mod eq;
+#[path = "../src/meta.rs"]
+mod meta;
+
 #[path = "../src/audio.rs"]
 mod audio;
 
-use audio::{collect_audio, is_audio, AudioEngine};
+use audio::{collect_audio, is_audio, AudioEngine, PlayMode};
 
 /// Write a one-second 16-bit mono PCM WAV file holding a soft sine wave.
 fn write_wav(path: &Path, freq: f32) {
@@ -48,8 +53,13 @@ fn write_wav(path: &Path, freq: f32) {
 }
 
 /// A scratch directory holding the generated sample tracks.
+///
+/// Every call gets its own directory: the tests run in parallel, and sharing
+/// one would let a test overwrite the samples another test is still reading.
 fn sample_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("tta-player-test-samples");
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tta-player-test-samples-{n}"));
     fs::create_dir_all(&dir).expect("create temp sample dir");
     write_wav(&dir.join("sample1.wav"), 440.0);
     write_wav(&dir.join("sample2.wav"), 660.0);
@@ -135,4 +145,193 @@ fn engine_loads_playlist_and_probes_duration() {
     // Seek is non-fatal.
     let _ = engine.seek(Duration::from_secs(1));
     engine.stop();
+}
+
+// ---------------------------------------------------------------- play modes
+
+/// Build an engine over the sample tracks, skipping the test when there is no
+/// audio device.
+fn engine_or_skip() -> Option<AudioEngine> {
+    match AudioEngine::new() {
+        Ok(e) => Some(e),
+        Err(e) => {
+            eprintln!("audio device unavailable, skipping: {e}");
+            None
+        }
+    }
+}
+
+#[test]
+fn play_mode_cycles_through_all_modes() {
+    let mut mode = PlayMode::Sequential;
+    let mut seen = vec![mode];
+    for _ in 0..3 {
+        mode = mode.next();
+        seen.push(mode);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            PlayMode::Sequential,
+            PlayMode::LoopOne,
+            PlayMode::LoopAll,
+            PlayMode::Shuffle,
+        ]
+    );
+    // The cycle wraps around.
+    assert_eq!(mode.next(), PlayMode::Sequential);
+}
+
+#[test]
+fn engine_reports_the_play_mode() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    assert_eq!(engine.mode(), PlayMode::Sequential);
+    engine.set_mode(PlayMode::Shuffle);
+    assert_eq!(engine.mode(), PlayMode::Shuffle);
+    assert_eq!(engine.cycle_mode(), PlayMode::Sequential);
+}
+
+#[test]
+fn sequential_mode_stops_after_the_last_track() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
+    let last = files.len() - 1;
+    engine.set_playlist(files);
+    engine.play_at(last).expect("play_at should succeed");
+    engine.set_mode(PlayMode::Sequential);
+
+    engine.on_track_finished().expect("advance should succeed");
+    // Still on the last track, but playback stopped — the list does not wrap.
+    assert_eq!(engine.current_index(), Some(last));
+    assert!(!engine.is_finished(), "a stopped player is not 'finished'");
+}
+
+#[test]
+fn loop_all_mode_wraps_around() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
+    let last = files.len() - 1;
+    engine.set_playlist(files);
+    engine.play_at(last).expect("play_at should succeed");
+    engine.set_mode(PlayMode::LoopAll);
+
+    engine.on_track_finished().expect("advance should succeed");
+    assert_eq!(engine.current_index(), Some(0));
+}
+
+#[test]
+fn loop_one_mode_repeats_the_same_track() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
+    engine.set_playlist(files);
+    engine.play_at(1).expect("play_at should succeed");
+    engine.set_mode(PlayMode::LoopOne);
+
+    engine.on_track_finished().expect("advance should succeed");
+    assert_eq!(engine.current_index(), Some(1));
+}
+
+#[test]
+fn shuffle_mode_picks_another_track() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
+    if files.len() < 2 {
+        return;
+    }
+    engine.set_playlist(files);
+    engine.play_at(0).expect("play_at should succeed");
+    engine.set_mode(PlayMode::Shuffle);
+
+    for _ in 0..8 {
+        let before = engine.current_index();
+        engine.on_track_finished().expect("advance should succeed");
+        assert_ne!(
+            engine.current_index(),
+            before,
+            "shuffle must not repeat the current track"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_track_is_not_a_finished_one() {
+    let Some(mut engine) = engine_or_skip() else { return };
+    let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
+    engine.set_playlist(files);
+    engine.play_at(0).expect("play_at should succeed");
+    engine.stop();
+    assert!(!engine.is_finished(), "stop() must not look like the end");
+}
+
+// ------------------------------------------------------------ equalizer wiring
+
+#[test]
+fn engine_passes_the_equalizer_settings_through() {
+    let Some(engine) = engine_or_skip() else { return };
+    let cfg = eq::EqConfig {
+        enabled: true,
+        bands: [3.0; eq::EQ_BANDS],
+        preamp: -2.0,
+    };
+    engine.set_eq_config(cfg);
+    let got = engine.eq_config();
+    assert!(got.enabled);
+    assert_eq!(got.bands[0], 3.0);
+    assert_eq!(got.preamp, -2.0);
+}
+
+#[test]
+fn engine_clamps_out_of_range_equalizer_gains() {
+    let Some(engine) = engine_or_skip() else { return };
+    engine.set_eq_config(eq::EqConfig {
+        enabled: true,
+        bands: [40.0; eq::EQ_BANDS],
+        preamp: -30.0,
+    });
+    let got = engine.eq_config();
+    assert_eq!(got.bands[0], eq::EQ_MAX_DB);
+    assert_eq!(got.preamp, -eq::EQ_MAX_DB);
+}
+
+// ------------------------------------------------------------------ metadata
+
+#[test]
+fn metadata_probe_reads_the_duration_of_a_wav() {
+    let files = sample_files();
+    let path = &files[0];
+    let m = meta::probe(path);
+    assert!(
+        m.duration.is_some(),
+        "the WAV duration should be readable"
+    );
+    let d = m.duration.unwrap();
+    assert!(
+        d > Duration::from_millis(800) && d < Duration::from_millis(1200),
+        "unexpected duration: {d:?}"
+    );
+    // A plain WAV carries no tags, so the title falls back to the file name.
+    assert!(m.title.is_none());
+    assert_eq!(m.display_title(path), "sample1");
+}
+
+#[test]
+fn background_scanner_fills_the_cache() {
+    let mut loader = meta::MetaLoader::new();
+    let files = sample_files();
+    loader.request(&files);
+    // The scan runs on a worker thread — give it a moment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        loader.poll();
+        if loader.get(&files[0]).is_some() {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("the background scanner did not finish in time");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let m = loader.get(&files[0]).expect("metadata should be cached");
+    assert!(m.duration.is_some());
+    assert!(!loader.is_pending(&files[0]));
 }

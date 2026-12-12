@@ -19,6 +19,7 @@ pub struct Rect {
     pub bottom: i32,
 }
 
+#[allow(dead_code)]
 impl Rect {
     pub fn width(&self) -> i32 {
         (self.right - self.left).max(1)
@@ -29,6 +30,7 @@ impl Rect {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the .skn format holds more than the UI renders
 pub struct Control {
     pub tag: String,
     pub rect: Option<Rect>,
@@ -43,6 +45,7 @@ pub struct Control {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the .skn format holds more than the UI renders
 pub struct PlayerWindow {
     pub image: Option<String>,
     pub rect: Option<Rect>,
@@ -53,6 +56,7 @@ pub struct PlayerWindow {
 /// Colors and font from Lyric.xml (root <ttplayer_lyric><Lyric .../>).
 /// Reverse engineered from all 56 shipped skins that include this file.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the .skn format holds more than the UI renders
 pub struct LyricStyle {
     pub text: Option<String>,
     pub hilight: Option<String>,
@@ -74,6 +78,7 @@ pub fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the .skn format holds more than the UI renders
 pub struct Skin {
     pub name: String,
     pub author: String,

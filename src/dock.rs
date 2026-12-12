@@ -21,6 +21,12 @@ pub const PLAYLIST: usize = 1;
 pub const LYRIC: usize = 2;
 pub const EQUALIZER: usize = 3;
 
+/// Exact native window titles of the four panels, indexed by panel id.
+///
+/// The titles are unique, so they double as the handle used to find a panel's
+/// HWND from the outside (`FindWindowW`).
+pub const PANEL_TITLES: [&str; N_PANELS] = ["千千静听", "播放列表", "歌词秀", "均衡器"];
+
 /// Edge-alignment distance in logical points (for re-docking free panels).
 const SNAP_DIST: f32 = 5.0;
 /// Movement below this is treated as noise, not a drag.
@@ -33,6 +39,7 @@ pub fn viewport_id(index: usize) -> ViewportId {
 
 /// Legacy egui `Window` id — no longer used for positioning, but kept so old
 /// code/tests that reference it still compile.
+#[allow(dead_code)]
 pub fn window_id(index: usize) -> Id {
     Id::new(("tta_panel", index))
 }
@@ -75,6 +82,7 @@ impl Default for DockManager {
     }
 }
 
+#[allow(dead_code)] // some helpers only the tests use
 impl DockManager {
     /// Whether a panel is currently part of the merged group.
     pub fn is_docked(&self, index: usize) -> bool {
