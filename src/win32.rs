@@ -40,6 +40,8 @@ extern "system" {
     pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
     pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
     pub fn ShowWindow(hwnd: HWND, command: i32) -> i32;
+    pub fn IsIconic(hwnd: HWND) -> i32;
+    pub fn SetForegroundWindow(hwnd: HWND) -> i32;
     pub fn SetWindowPos(
         hwnd: HWND,
         after: HWND,
@@ -165,6 +167,69 @@ pub fn make_tool_window(hwnd: HWND) -> bool {
 pub fn find_panel(title: &str) -> HWND {
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+/// Holder for the named mutex that keeps a second copy of the player from
+/// starting. It must live for the whole process: dropping it releases the
+/// name while the windows are still on screen.
+pub struct SingleInstance {
+    _handle: *mut c_void,
+}
+
+/// Claim the "only one player" lock.
+///
+/// Returns `None` when another instance already owns it. In that case the
+/// running player's main window is restored and brought to the front, so a
+/// second launch behaves like "switch to the player that is already open"
+/// instead of opening a duplicate set of four windows.
+pub fn claim_single_instance() -> Option<SingleInstance> {
+    // `Local\` scopes the name to the logged-in session, which is what a
+    // desktop player wants (several users may each run their own copy).
+    let name: Vec<u16> = "Local\\tta-player-single-instance\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            // Could not even create the mutex: never block the user over it.
+            return Some(SingleInstance { _handle: handle });
+        }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            focus_running_instance();
+            None
+        } else {
+            Some(SingleInstance { _handle: handle })
+        }
+    }
+}
+
+/// Pull the already-running player forward: restore it if minimised, then
+/// activate it. The caller has just been launched by the user, so it still
+/// owns the foreground right and `SetForegroundWindow` is allowed to win.
+fn focus_running_instance() {
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    let hwnd = find_panel(dock::PANEL_TITLES[dock::MAIN]);
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd);
+    }
 }
 
 /// Show/hide a window without changing its z-order or stealing focus.

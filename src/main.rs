@@ -52,6 +52,15 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // One player per session: a second launch just brings the running window
+    // forward. Without this, every start opened another full set of four
+    // windows — and the copies fought over the same layout file on exit.
+    #[cfg(target_os = "windows")]
+    let _instance = match win32::claim_single_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
     let options = eframe::NativeOptions {
         // The root viewport is only an invisible host that keeps the app alive.
         // The four real panels are independent immediate viewports below.

@@ -7,6 +7,9 @@ use egui::{Color32, Rect, Vec2};
 /// Number of spectrum bars the visualiser draws.
 pub const SPECTRUM_BARS: usize = 48;
 
+/// Height of every window's hand-painted title bar (main and child panels).
+pub const TITLE_H: f32 = 24.0;
+
 pub const C_TITLE_TOP: Color32 = Color32::from_rgb(52, 60, 104);
 pub const C_TITLE_BOT: Color32 = Color32::from_rgb(26, 30, 60);
 pub const C_BG_TOP: Color32 = Color32::from_rgb(30, 34, 62);
@@ -74,6 +77,35 @@ pub fn paint_vgrad(p: &egui::Painter, rect: Rect, top: Color32, bottom: Color32)
             0.0,
             c,
         );
+    }
+}
+
+
+/// Horizontal gradient via thin stacked rects (playlist row highlight, EQ).
+pub fn paint_hgrad(p: &egui::Painter, rect: Rect, left: Color32, right: Color32) {
+    const N: usize = 24;
+    for i in 0..N {
+        let t0 = i as f32 / N as f32;
+        let t1 = (i + 1) as f32 / N as f32;
+        let x0 = rect.left() + rect.width() * t0;
+        let x1 = rect.left() + rect.width() * t1;
+        let c = lerp_color(left, right, (t0 + t1) * 0.5);
+        p.rect_filled(
+            Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x1 + 0.5, rect.bottom())),
+            0.0,
+            c,
+        );
+    }
+}
+
+
+/// Faint dashed horizontal guide line (EQ board grid).
+pub fn paint_dash_line(p: &egui::Painter, y: f32, x0: f32, x1: f32, color: Color32) {
+    let mut x = x0;
+    while x < x1 {
+        let x2 = (x + 3.0).min(x1);
+        p.line_segment([egui::pos2(x, y), egui::pos2(x2, y)], egui::Stroke::new(1.0_f32, color));
+        x += 6.0;
     }
 }
 

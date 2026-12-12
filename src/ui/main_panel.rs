@@ -31,115 +31,151 @@ impl PlayerApp {
     ) {
         let is_main = index == dock::MAIN;
         let vp = dock::viewport_id(index);
-        // Only the main window has the TTPlayer logo, like the original.
-        let logo_id = if is_main {
-            self.logo.as_ref().map(|t| t.id())
-        } else {
-            None
-        };
-        // Give the title bar its own brighter strip + separator line, so the
-        // title text stands out instead of blending into the dark panel body.
-        let bar_rect = Rect::from_min_size(
-            egui::pos2(ui.max_rect().left(), ui.cursor().min.y),
-            egui::vec2(ui.max_rect().width(), 22.0),
+        // Same chrome as the main window: gradient strip, lit bottom edge,
+        // logo + shadowed title on the left, boxy controls on the right. The
+        // strip is painted on its own layer from the viewport's top edge, so
+        // it is flush with the window border (the panel frame's inner margin
+        // would otherwise leave a dark gap around it).
+        let screen = ctx.screen_rect();
+        let bar_rect = Rect::from_min_size(screen.min, egui::vec2(screen.width(), TITLE_H));
+        let p = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new(("panel_chrome", index)),
+        ));
+        paint_vgrad(&p, bar_rect, C_TITLE_TOP, C_TITLE_BOT);
+        // Dark seam under the strip, exactly like the one the main window's
+        // info band draws over the title bar's bottom edge.
+        p.line_segment(
+            [bar_rect.left_bottom(), bar_rect.right_bottom()],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(4, 6, 14)),
         );
-        {
-            let p = ui.painter();
-            paint_vgrad(p, bar_rect, C_TITLE_TOP, C_TITLE_BOT);
-            p.line_segment(
-                [bar_rect.left_bottom(), bar_rect.right_bottom()],
-                egui::Stroke::new(1.0_f32, Color32::from_rgb(100, 122, 184)),
-            );
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let id = egui::Id::new(("titlebar_drag", index));
-            let drag_resp = ui.interact(
-                ui.available_rect_before_wrap(),
-                id,
-                egui::Sense::drag(),
-            );
-            if let Some(tex_id) = logo_id {
-                ui.add(egui::Image::new((tex_id, Vec2::new(15.0, 15.0))));
+
+        // Logo: main window only (seat at centre 13, 16×16). Child windows
+        // start their title straight from a small left padding instead.
+        if is_main {
+            if let Some(tex) = self.logo.as_ref() {
+                let lr = Rect::from_center_size(
+                    egui::pos2(bar_rect.left() + 13.0, bar_rect.center().y),
+                    egui::vec2(16.0, 16.0),
+                );
+                p.image(
+                    tex.id(),
+                    lr,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
-            ui.label(
-                egui::RichText::new(title)
-                    .strong()
-                    .size(12.0)
-                    .color(Color32::from_rgb(240, 244, 255)),
-            );
-            if is_main {
-                // Unified group drag: move MAIN *and* every docked panel
-                // ourselves with the same per-frame pointer delta. MAIN is NOT
-                // handed to the OS window-drag, otherwise it would move
-                // instantly while the children lag behind by a frame and the
-                // stack would look like it is "chasing" the main window.
-                if drag_resp.drag_started() {
-                    self.group_drag = true;
-                    self.drag_prev_ptr = None;
-                }
-                if self.group_drag {
-                    let outer_min = ctx.input(|i| {
-                        i.raw.viewports.get(&vp).and_then(|v| v.outer_rect).map(|r| r.min)
-                    });
-                    let local = ui.input(|i| i.pointer.interact_pos());
-                    if let (Some(om), Some(lp)) = (outer_min, local) {
-                        let g = egui::pos2(om.x + lp.x, om.y + lp.y);
-                        if let Some(prev) = self.drag_prev_ptr {
-                            let d = g - prev;
-                            if d.length() > 0.01 {
-                                let ppp = ctx.pixels_per_point();
-                                let c = self.dock.translate_group(d, ppp);
-                                // Apply right away (not via pending_cmds, which
-                                // is drained at the *next* frame's start) to
-                                // keep the group latency down to ~1 frame.
-                                #[cfg(target_os = "windows")]
-                                move_panels_win32(&c, ppp);
-                                #[cfg(not(target_os = "windows"))]
-                                dock::DockManager::apply_commands(ctx, &c);
-                            }
-                        }
-                        self.drag_prev_ptr = Some(g);
+        }
+        let title_x = bar_rect.left() + if is_main { 25.0 } else { 10.0 };
+        let tp = egui::pos2(title_x, bar_rect.center().y);
+        p.text(
+            tp + egui::vec2(1.0, 1.0),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(13.0),
+            Color32::from_black_alpha(170),
+        );
+        p.text(
+            tp,
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(13.0),
+            C_TEXT,
+        );
+
+        // Close button: same size / colours as the main window's trio.
+        let bw = 20.0;
+        let bh = 16.0;
+        let br = Rect::from_min_size(
+            egui::pos2(bar_rect.right() - 4.0 - bw, bar_rect.center().y - bh * 0.5),
+            egui::vec2(bw, bh),
+        );
+        let r = ui
+            .interact(br, egui::Id::new(("child_close", index)), egui::Sense::click())
+            .on_hover_text("关闭");
+        let fill = if r.hovered() {
+            Color32::from_rgb(64, 86, 150)
+        } else {
+            C_BTN_DARK
+        };
+        p.rect_filled(br, 2.0, fill);
+        p.rect_stroke(br, 2.0, egui::Stroke::new(1.0_f32, C_BTN_EDGE), egui::StrokeKind::Inside);
+        p.text(
+            br.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(11.0),
+            C_TEXT,
+        );
+        if r.clicked() {
+            *show_flag = false;
+        }
+
+        // Everything left of the controls drags the window.
+        let drag_rect = Rect::from_min_max(bar_rect.min, egui::pos2(br.left() - 4.0, bar_rect.bottom()));
+        let drag_resp = ui.interact(
+            drag_rect,
+            egui::Id::new(("titlebar_drag", index)),
+            egui::Sense::drag(),
+        );
+        if is_main {
+            self.drag_main_group(ctx, ui, &vp, &drag_resp);
+        } else if drag_resp.drag_started() && ui.input(|i| i.pointer.primary_down()) {
+            ctx.send_viewport_cmd_to(vp, ViewportCommand::StartDrag);
+        }
+
+        // Push the panel content below the strip. The frame's own top margin is
+        // already applied by the cursor, so only the remainder is added.
+        let consumed = (bar_rect.bottom() + 8.0 - ui.cursor().min.y).max(0.0);
+        ui.add_space(consumed);
+    }
+
+
+    /// Unified group drag: move MAIN *and* every docked panel ourselves with
+    /// the same per-frame pointer delta. MAIN is NOT handed to the OS
+    /// window-drag, otherwise it would move instantly while the children lag
+    /// behind by a frame and the stack would look like it is chasing it.
+    fn drag_main_group(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &egui::Ui,
+        vp: &egui::ViewportId,
+        drag_resp: &egui::Response,
+    ) {
+        if drag_resp.drag_started() {
+            self.group_drag = true;
+            self.drag_prev_ptr = None;
+        }
+        if self.group_drag {
+            let outer_min = ctx.input(|i| {
+                i.raw.viewports.get(vp).and_then(|v| v.outer_rect).map(|r| r.min)
+            });
+            let local = ui.input(|i| i.pointer.interact_pos());
+            if let (Some(om), Some(lp)) = (outer_min, local) {
+                let g = egui::pos2(om.x + lp.x, om.y + lp.y);
+                if let Some(prev) = self.drag_prev_ptr {
+                    let d = g - prev;
+                    if d.length() > 0.01 {
+                        let ppp = ctx.pixels_per_point();
+                        let c = self.dock.translate_group(d, ppp);
+                        // Apply right away (not via pending_cmds, which is
+                        // drained at the *next* frame's start) to keep the
+                        // group latency down to ~1 frame.
+                        #[cfg(target_os = "windows")]
+                        move_panels_win32(&c, ppp);
+                        #[cfg(not(target_os = "windows"))]
+                        dock::DockManager::apply_commands(ctx, &c);
                     }
                 }
-                // Stop *after* the final delta above so the release frame is
-                // not lost (otherwise the stack lands a few px short).
-                if drag_resp.drag_stopped() {
-                    self.group_drag = false;
-                    self.drag_prev_ptr = None;
-                }
-            } else if drag_resp.drag_started() && ui.input(|i| i.pointer.primary_down()) {
-                ctx.send_viewport_cmd_to(vp, ViewportCommand::StartDrag);
+                self.drag_prev_ptr = Some(g);
             }
-            // Right-aligned window controls, painted in exactly the same style
-            // as the main window's trio (dark box + light edge + glyph).
-            let bw = 20.0;
-            let bh = 16.0;
-            let bx = bar_rect.right() - 4.0 - bw;
-            let by = bar_rect.center().y - bh * 0.5;
-            let br = Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh));
-            let r = ui
-                .interact(br, egui::Id::new(("child_close", index)), egui::Sense::click())
-                .on_hover_text("关闭");
-            let fill = if r.hovered() {
-                Color32::from_rgb(64, 86, 150)
-            } else {
-                C_BTN_DARK
-            };
-            let p = ui.painter();
-            p.rect_filled(br, 2.0, fill);
-            p.rect_stroke(br, 2.0, egui::Stroke::new(1.0_f32, C_BTN_EDGE), egui::StrokeKind::Inside);
-            p.text(
-                br.center(),
-                egui::Align2::CENTER_CENTER,
-                "×",
-                egui::FontId::proportional(11.0),
-                C_TEXT,
-            );
-            if r.clicked() {
-                *show_flag = false;
-            }
-        });
+        }
+        // Stop *after* the final delta above so the release frame is not lost
+        // (otherwise the stack lands a few px short).
+        if drag_resp.drag_stopped() {
+            self.group_drag = false;
+            self.drag_prev_ptr = None;
+        }
     }
 
 
@@ -195,6 +231,12 @@ impl PlayerApp {
                             self.ui_main(ctx, ui, &mut show);
                         }
                     });
+                // OS-level close (taskbar "关闭窗口" / Alt+F4) has to behave
+                // like our own × — otherwise the window goes away while the
+                // process and the docked panels stay alive.
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    show = false;
+                }
             },
         );
         self.panel_created[dock::MAIN] = true;
@@ -213,7 +255,7 @@ impl PlayerApp {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let full = ui.available_rect_before_wrap();
         let w = full.width();
-        let title_h = 24.0;
+        let title_h = TITLE_H;
         let info_h = 22.0;
         let prog_h = 14.0;
         let ctrl_h = 78.0;
@@ -398,8 +440,9 @@ impl PlayerApp {
             right - 2.0 * bw - gap,
             right - bw,
         ];
-        let syms = ["□", "—", "×"];
-        let ids = ["max", "min", "close"];
+        // Windows-style order, left to right: minimise, maximise, close.
+        let syms = ["—", "□", "×"];
+        let ids = ["min", "max", "close"];
         let vp = dock::viewport_id(dock::MAIN);
         let maximized = ctx.input(|i| {
             i.raw.viewports.get(&vp).and_then(|v| v.maximized).unwrap_or(false)
@@ -424,10 +467,10 @@ impl PlayerApp {
             if r.clicked() {
                 match i {
                     0 => {
-                        ctx.send_viewport_cmd_to(vp, ViewportCommand::Maximized(!maximized));
+                        ctx.send_viewport_cmd_to(vp, ViewportCommand::Minimized(true));
                     }
                     1 => {
-                        ctx.send_viewport_cmd_to(vp, ViewportCommand::Minimized(true));
+                        ctx.send_viewport_cmd_to(vp, ViewportCommand::Maximized(!maximized));
                     }
                     _ => *show = false,
                 }
@@ -591,7 +634,8 @@ impl PlayerApp {
         p.rect_stroke(side_rect, 3.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(80, 90, 150)), egui::StrokeKind::Inside);
 
         let playing = self.engine.as_ref().map(|e| !e.is_paused()).unwrap_or(false);
-        // Same line as the original: "状态: 播放   立体声".
+        // Same line as the original: "状态: 播放". The old "   立体声" suffix
+        // ran underneath the play-mode chip in this narrower panel.
         p.text(
             egui::pos2(side_rect.left() + 8.0, side_rect.top() + 8.0),
             egui::Align2::LEFT_TOP,
@@ -600,44 +644,9 @@ impl PlayerApp {
             C_TEXT,
         );
 
-        // Play mode (sequential / one / all / shuffle) — click to cycle.
-        let mode = self
-            .engine
-            .as_ref()
-            .map(|e| e.mode())
-            .unwrap_or(PlayMode::Sequential);
-        let mode_rect = Rect::from_min_size(
-            egui::pos2(side_rect.right() - 42.0, side_rect.top() + 4.0),
-            egui::vec2(36.0, 15.0),
-        );
-        let mode_resp = ui
-            .interact(mode_rect, egui::Id::new("main_play_mode"), egui::Sense::click())
-            .on_hover_text(format!("{}（点击切换）", mode.hint()));
-        p.rect_filled(
-            mode_rect,
-            2.0,
-            if mode_resp.hovered() {
-                Color32::from_rgb(40, 50, 88)
-            } else {
-                C_BTN_DARK
-            },
-        );
-        p.rect_stroke(
-            mode_rect,
-            2.0,
-            egui::Stroke::new(1.0_f32, C_BTN_EDGE),
-            egui::StrokeKind::Inside,
-        );
-        p.text(
-            mode_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            mode.label(),
-            egui::FontId::proportional(10.0),
-            C_TEXT,
-        );
-        if mode_resp.clicked() {
-            self.cycle_play_mode();
-        }
+        // Play mode lives in the bottom message strip (see paint_ctrl) — the
+        // side panel is too narrow for it and the chip used to sit on top of
+        // the status line.
 
         // Volume: little speaker + track + knob + value, vertically centred in
         // the space between the status line (above) and the PL/EQ/LRC buttons
@@ -693,16 +702,55 @@ impl PlayerApp {
             }
         }
 
-        // PL / EQ / LRC buttons.
+        // PL / EQ / LRC toggles + the play-mode cycle chip. Four equal chips
+        // share the row, so the mode control no longer sits on top of the
+        // status line or floats alone in the bottom corner.
         let labels = ["PL", "EQ", "LRC"];
-        let bw = (side_rect.width() - 16.0 - 8.0) / 3.0;
+        let mode = self
+            .engine
+            .as_ref()
+            .map(|e| e.mode())
+            .unwrap_or(PlayMode::Sequential);
+        let bw = (side_rect.width() - 16.0 - 12.0) / 4.0;
         let bh = 18.0;
         let by = side_rect.bottom() - bh - 8.0;
-        for (i, label) in labels.iter().enumerate() {
+        for i in 0..4 {
             let br = Rect::from_min_size(
                 egui::pos2(side_rect.left() + 8.0 + i as f32 * (bw + 4.0), by),
                 egui::vec2(bw, bh),
             );
+            if i == 3 {
+                let r = ui
+                    .interact(br, egui::Id::new("main_play_mode"), egui::Sense::click())
+                    .on_hover_text(format!("播放模式：{}（点击切换）", mode.hint()));
+                p.rect_filled(
+                    br,
+                    2.0,
+                    if r.hovered() {
+                        Color32::from_rgb(40, 54, 96)
+                    } else {
+                        Color32::from_rgb(26, 34, 64)
+                    },
+                );
+                p.rect_stroke(
+                    br,
+                    2.0,
+                    egui::Stroke::new(1.0_f32, Color32::from_rgb(74, 94, 150)),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    br.center(),
+                    egui::Align2::CENTER_CENTER,
+                    mode.label(),
+                    egui::FontId::proportional(9.5),
+                    Color32::from_rgb(146, 194, 255),
+                );
+                if r.clicked() {
+                    self.cycle_play_mode();
+                }
+                continue;
+            }
+            let label = labels[i];
             let r = ui.interact(br, egui::Id::new(("main_toggle", i)), egui::Sense::click());
             let active = match i {
                 0 => self.show_playlist,
@@ -721,7 +769,7 @@ impl PlayerApp {
             p.text(
                 br.center(),
                 egui::Align2::CENTER_CENTER,
-                *label,
+                label,
                 egui::FontId::proportional(10.0),
                 if active { C_TEXT } else { C_TEXT_DIM },
             );
@@ -867,6 +915,7 @@ impl PlayerApp {
         };
         let is_error = error.is_some();
         let message = error.or_else(|| self.status_text().map(|s| s.to_string()));
+
         if let Some(msg) = message {
             let font = egui::FontId::proportional(10.0);
             let text = truncate_to_width(

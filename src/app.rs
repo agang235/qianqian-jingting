@@ -126,6 +126,9 @@ impl PlayerApp {
             Err(e) => (None, e),
         };
         let playlist = collect_audio(&audio_inputs);
+        // Files named on the command line are an explicit "play this now"
+        // request; they win over the playlist restored from the last session.
+        let play_from_cli = !playlist.is_empty();
         let mut volume = 1.0;
         if let Some(e) = engine.as_ref() {
             volume = e.volume();
@@ -211,12 +214,15 @@ impl PlayerApp {
         app.dock.set_pos(dock::EQUALIZER, egui::pos2(40.0, 800.0));
         app.set_playlist();
         // Restore the previous run's window layout (positions / docked state /
-        // which panels are visible / volume) when present.
+        // which panels are visible / volume) and its playlist when present.
         app.load_layout();
+        app.last_current = app.engine.as_ref().and_then(|e| e.current_index());
         app.auto_load_lyric();
         // Auto-start the first track so the spectrum/position are live right
-        // away (the CLI files are an explicit "play this" request).
-        if !app.playlist.is_empty() {
+        // away (the CLI files are an explicit "play this" request). A playlist
+        // restored from disk waits on its last track instead of starting by
+        // itself every launch.
+        if play_from_cli && !app.playlist.is_empty() {
             if let Some(e) = app.engine.as_mut() {
                 let _ = e.play_at(0);
             }
@@ -549,6 +555,14 @@ impl PlayerApp {
             "eq_bands": self.eq_bands,
             "eq_preamp": self.eq_preamp,
             "play_mode": self.engine.as_ref().map(|e| e.mode().label()).unwrap_or("顺序"),
+            // The playlist itself, in the user's own order (so ↑/↓ and manual
+            // additions survive a restart), plus the track that was current.
+            "playlist": self
+                .playlist
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            "current": self.engine.as_ref().and_then(|e| e.current_index()),
         });
         if let Ok(text) = serde_json::to_string(&data) {
             let _ = std::fs::write(path, text);
@@ -640,6 +654,58 @@ impl PlayerApp {
         // The restored curve must reach the audio engine.
         self.apply_eq();
         self.status = String::new();
+        // Bring back the playlist of the previous session, unless this run was
+        // handed explicit files on the command line.
+        if self.playlist.is_empty() {
+            self.restore_playlist(&v);
+        }
+    }
+
+
+    /// Rebuild the playlist from a saved layout (`playlist` + `current`).
+    ///
+    /// Entries whose file has moved or been deleted are dropped instead of
+    /// left as dead rows, and the user is told how many were skipped.
+    fn restore_playlist(&mut self, v: &serde_json::Value) {
+        let Some(list) = v.get("playlist").and_then(|p| p.as_array()) else { return };
+        let mut restored: Vec<PathBuf> = Vec::with_capacity(list.len());
+        let mut missing = 0usize;
+        for item in list {
+            let Some(s) = item.as_str() else { continue };
+            if s.is_empty() {
+                continue;
+            }
+            let path = PathBuf::from(s);
+            if path.is_file() {
+                if !restored.contains(&path) {
+                    restored.push(path);
+                }
+            } else {
+                missing += 1;
+            }
+        }
+        if restored.is_empty() {
+            if missing > 0 {
+                self.notify(format!("上次的播放列表中 {missing} 首文件已找不到"));
+            }
+            return;
+        }
+        self.playlist = restored;
+        self.set_playlist();
+        // Load — but do not start — the track that was current last time, so
+        // the title bar and the highlight pick up where the user left off.
+        let current = v.get("current").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+        let index = current.min(self.playlist.len() - 1);
+        if let Some(e) = self.engine.as_mut() {
+            if e.play_at(index).is_ok() {
+                e.pause();
+            }
+        }
+        self.notify(if missing == 0 {
+            format!("已恢复上次的播放列表 ({} 首)", self.playlist.len())
+        } else {
+            format!("已恢复 {} 首, {missing} 首文件已不存在", self.playlist.len())
+        });
     }
 
 
@@ -733,6 +799,14 @@ impl eframe::App for PlayerApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // OS close on the hidden host viewport (e.g. the taskbar button when
+        // the main window is hidden) must quit the whole player, not just
+        // tear down that one viewport and leave the panels orphaned.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_layout();
+            std::process::exit(0);
+        }
+
         // Pick up the tags/duration the background scanner found.
         self.meta.poll();
 
