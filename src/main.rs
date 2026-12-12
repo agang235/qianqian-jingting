@@ -25,6 +25,8 @@ mod eq;
 mod lyric;
 mod meta;
 mod skin;
+#[cfg(target_os = "windows")]
+mod tray;
 mod ui;
 
 #[cfg(target_os = "windows")]
@@ -60,6 +62,10 @@ fn main() -> eframe::Result<()> {
         Some(guard) => guard,
         None => return Ok(()),
     };
+
+    // Notification-area icon: "最小化到托盘" needs somewhere to come back from.
+    #[cfg(target_os = "windows")]
+    tray::spawn();
 
     let options = eframe::NativeOptions {
         // The root viewport is only an invisible host that keeps the app alive.

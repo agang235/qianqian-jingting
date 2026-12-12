@@ -149,6 +149,12 @@ pub struct PlayerApp {
     /// State of the prompt's "记住我的选择" tick box (not persisted: it is the
     /// answer for the *next* close, and only matters when it is ticked).
     pub(crate) close_ask_remember: bool,
+    /// True while the player lives only in the notification area: every window
+    /// is hidden and the tray icon is the only way back.
+    pub(crate) in_tray: bool,
+    /// Panel positions captured when the app went into the tray, so the group
+    /// reappears exactly where it was instead of at the default stack.
+    pub(crate) tray_layout: Option<([Option<egui::Pos2>; dock::N_PANELS], [bool; dock::N_PANELS])>,
 }
 
 
@@ -221,6 +227,8 @@ impl PlayerApp {
             close_action: CloseAction::Ask,
             close_ask: false,
             close_ask_remember: false,
+            in_tray: false,
+            tray_layout: None,
         };
         // HD icon set: `logo.png` is the 256×256 master (title-bar texture),
         // `logo_32.png` the dedicated 32×32 render used for the window icon.
@@ -857,6 +865,52 @@ impl eframe::App for PlayerApp {
             std::process::exit(0);
         }
 
+        // Notification-area icon: serve its commands and keep its menu label
+        // in step with the transport. While the player lives only in the tray
+        // nothing is on screen to generate frames, so a slow repaint timer has
+        // to be kept alive or clicks would sit unserviced.
+        #[cfg(target_os = "windows")]
+        {
+            use crate::tray;
+            if let Some(e) = self.engine.as_ref() {
+                tray::set_playing(!e.is_paused());
+            }
+            match tray::take_cmd() {
+                tray::CMD_SHOW => self.leave_tray(ctx),
+                tray::CMD_TOGGLE => {
+                    if let Some(e) = self.engine.as_mut() {
+                        if e.is_paused() {
+                            e.play();
+                        } else {
+                            e.pause();
+                        }
+                    }
+                }
+                tray::CMD_PREV => {
+                    if let Some(e) = self.engine.as_mut() {
+                        if let Err(err) = e.prev() {
+                            self.notify(err);
+                        }
+                    }
+                }
+                tray::CMD_NEXT => {
+                    if let Some(e) = self.engine.as_mut() {
+                        if let Err(err) = e.next() {
+                            self.notify(err);
+                        }
+                    }
+                }
+                tray::CMD_EXIT => {
+                    self.save_layout();
+                    std::process::exit(0);
+                }
+                _ => {}
+            }
+            if self.in_tray {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+
         // Pick up the tags/duration the background scanner found.
         self.meta.poll();
 
@@ -913,7 +967,9 @@ impl eframe::App for PlayerApp {
                     .and_then(|v| v.minimized)
                     .unwrap_or(false)
             });
-            if main_min != self.panels_hidden_for_min || main_min {
+            // Living in the tray hides the panels just like minimizing does.
+            let hide_panels = main_min || self.in_tray;
+            if hide_panels != self.panels_hidden_for_min || hide_panels {
                 let titles: [(usize, &str, bool); 3] = [
                     (dock::PLAYLIST, "播放列表", self.show_playlist),
                     (dock::LYRIC, "歌词秀", self.show_lyric),
@@ -925,10 +981,10 @@ impl eframe::App for PlayerApp {
                     }
                     let hwnd = win32::find_panel(title);
                     if !hwnd.is_null() {
-                        win32::set_window_shown(hwnd, !main_min);
+                        win32::set_window_shown(hwnd, !hide_panels);
                     }
                 }
-                self.panels_hidden_for_min = main_min;
+                self.panels_hidden_for_min = hide_panels;
             }
         }
 
@@ -1059,5 +1115,97 @@ impl eframe::App for PlayerApp {
         // dormant when nothing happens, and then the group-minimize sync (and
         // the moving clock / spectrum) would only wake on mouse events.
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+}
+
+
+impl PlayerApp {
+    /// Hide all four windows and live in the notification area instead: the
+    /// player keeps running and playing, the taskbar button disappears, and
+    /// the tray icon is the way back.
+    pub(crate) fn enter_tray(&mut self, ctx: &egui::Context) {
+        if self.in_tray {
+            return;
+        }
+        self.in_tray = true;
+        self.close_ask = false;
+        // Remember where everything sits while the handles are still valid.
+        self.save_layout();
+        self.tray_layout = Some(self.dock.snapshot());
+        // `Visible(false)` (not a bare `ShowWindow`) keeps egui in the loop:
+        // it knows the views are hidden on purpose instead of treating the
+        // disappearing windows as closed ones.
+        for i in 0..dock::N_PANELS {
+            if i != dock::MAIN {
+                let shown = match i {
+                    dock::PLAYLIST => self.show_playlist,
+                    dock::LYRIC => self.show_lyric,
+                    _ => self.show_equalizer,
+                };
+                if !shown {
+                    continue;
+                }
+            }
+            ctx.send_viewport_cmd_to(dock::viewport_id(i), ViewportCommand::Visible(false));
+        }
+        #[cfg(target_os = "windows")]
+        crate::tray::balloon("仍在后台播放，点击托盘图标回到主界面");
+        ctx.request_repaint();
+    }
+
+    /// Come back from the notification area with the whole group.
+    pub(crate) fn leave_tray(&mut self, ctx: &egui::Context) {
+        if !self.in_tray {
+            return;
+        }
+        self.in_tray = false;
+        // Windows may have been re-created while hidden: re-apply their saved
+        // positions and icons, and pretend the panels were hidden so the
+        // per-frame sync shows them again.
+        for i in 0..dock::N_PANELS {
+            self.panel_created[i] = false;
+            self.icon_sent[i] = false;
+        }
+        self.panels_hidden_for_min = true;
+        self.group_in_front = false;
+        // Put the group back exactly where it was before it went into the
+        // tray: hiding the windows costs them their position bookkeeping, and
+        // without this the panels would reappear stacked on the main window.
+        let saved = self.tray_layout.take();
+        if let Some((pos, docked)) = &saved {
+            self.dock.restore(pos, docked);
+        }
+
+        ctx.send_viewport_cmd_to(dock::viewport_id(dock::MAIN), ViewportCommand::Minimized(false));
+        for i in 0..dock::N_PANELS {
+            if i != dock::MAIN {
+                let shown = match i {
+                    dock::PLAYLIST => self.show_playlist,
+                    dock::LYRIC => self.show_lyric,
+                    _ => self.show_equalizer,
+                };
+                if !shown {
+                    continue;
+                }
+            }
+            ctx.send_viewport_cmd_to(dock::viewport_id(i), ViewportCommand::Visible(true));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Place the windows before they become visible again, so nothing
+            // flashes at a stale spot.
+            if let Some((pos, _)) = &saved {
+                let ppp = ctx.pixels_per_point();
+                let cmds: Vec<(egui::viewport::ViewportId, egui::Pos2)> = (0..dock::N_PANELS)
+                    .filter_map(|i| pos[i].map(|p| (dock::viewport_id(i), p)))
+                    .collect();
+                win32::move_panels_win32(&cmds, ppp);
+            }
+            let main = win32::find_panel(dock::PANEL_TITLES[dock::MAIN]);
+            if !main.is_null() {
+                win32::show_and_focus(main);
+            }
+        }
+        ctx.request_repaint();
     }
 }

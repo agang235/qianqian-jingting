@@ -250,13 +250,11 @@ impl PlayerApp {
 
 
     /// React to a close gesture on the main window: quit, minimize to the
-    /// taskbar, or ask first (the QQ-style prompt).
+    /// notification area, or ask first (the QQ-style prompt).
     pub(crate) fn request_close(&mut self, ctx: &egui::Context, show: &mut bool) {
         match self.close_action {
             CloseAction::Exit => *show = false,
-            CloseAction::Minimize => {
-                ctx.send_viewport_cmd_to(dock::viewport_id(dock::MAIN), ViewportCommand::Minimized(true));
-            }
+            CloseAction::Minimize => self.enter_tray(ctx),
             CloseAction::Ask => {
                 self.close_ask = true;
             }
@@ -301,10 +299,11 @@ impl PlayerApp {
     /// "关闭窗口") the first time.
     ///
     /// Painted last inside the window so a scrim can swallow the clicks meant
-    /// for the player underneath: "最小化到任务栏" keeps everything alive and
-    /// just hides the window, "退出程序" really quits. Ticking "记住我的选择"
-    /// stores the answer in the layout file, so the prompt never comes back
-    /// until the user clears it there (or deletes the file).
+    /// for the player underneath: "最小化到托盘" hides all four windows into the
+    /// notification area (bottom right, next to the clock) where playback keeps
+    /// going, "退出程序" really quits. Ticking "记住我的选择" stores the answer
+    /// in the layout file, so the prompt never comes back until the user clears
+    /// it there (or deletes the file).
     pub(crate) fn paint_close_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, show: &mut bool) {
         if !self.close_ask {
             return;
@@ -358,7 +357,7 @@ impl PlayerApp {
         p.text(
             egui::pos2(card.left() + 12.0, head.bottom() + 14.0),
             egui::Align2::LEFT_CENTER,
-            "要退出程序，还是最小化到任务栏？",
+            "要退出程序，还是最小化到托盘？",
             egui::FontId::proportional(11.5),
             C_TEXT_DIM,
         );
@@ -428,7 +427,7 @@ impl PlayerApp {
         p.text(
             br1.center(),
             egui::Align2::CENTER_CENTER,
-            "最小化到任务栏",
+            "最小化到托盘",
             egui::FontId::proportional(11.5),
             if hot1 { Color32::from_rgb(190, 216, 255) } else { Color32::from_rgb(146, 194, 255) },
         );
@@ -456,7 +455,7 @@ impl PlayerApp {
                 self.save_layout();
             }
             self.close_ask = false;
-            ctx.send_viewport_cmd_to(dock::viewport_id(dock::MAIN), ViewportCommand::Minimized(true));
+            self.enter_tray(ctx);
         }
         if r2.clicked() {
             if self.close_ask_remember {

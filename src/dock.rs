@@ -115,9 +115,12 @@ impl DockManager {
     ) -> Vec<(ViewportId, Pos2)> {
         let cur = Self::observed_positions(ctx);
 
-        // First frame where every viewport has a real rect: stack them flush,
-        // and record their slot offsets relative to MAIN.
-        if self.needs_initial_stack && cur.iter().all(|p| p.is_some()) {
+        // First frame where MAIN has a real rect: stack the panels that exist
+        // flush below it, and record their slot offsets relative to MAIN.
+        // Panels closed at launch have no window yet, so they only get their
+        // slot recorded — that is what places them correctly when the user
+        // opens them later.
+        if self.needs_initial_stack && cur[MAIN].is_some() {
             let base = Pos2::new(60.0, 60.0);
             // Heights are not known from outer_rect alone on the very first
             // frame reliably, so use the panel default heights. Slots are
@@ -127,11 +130,13 @@ impl DockManager {
             let mut top = base.y;
             for i in 0..N_PANELS {
                 let p = Pos2::new(base.x, top);
-                self.pos[i] = Some(p);
-                self.prev[i] = Some(p);
                 self.docked[i] = true;
                 self.slot[i] = p - base;
-                cmds.push((viewport_id(i), p));
+                if cur[i].is_some() {
+                    self.pos[i] = Some(p);
+                    self.prev[i] = Some(p);
+                    cmds.push((viewport_id(i), p));
+                }
                 top += heights[i];
             }
             self.needs_initial_stack = false;

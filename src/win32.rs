@@ -64,16 +64,12 @@ extern "system" {
     pub fn SendMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
-/// Set a 32×32 `ICON_BIG` from the embedded .ico so the taskbar shows a
-/// crisp logo (winit only fills in the 16px `ICON_SMALL`).
-///
-/// `CreateIconFromResourceEx` expects a raw **DIB** icon resource
-/// (BITMAPINFOHEADER + XOR mask + AND mask), *not* a PNG-compressed
-/// `.ico` entry — so `assets/logo.ico` must keep its DIB payloads.
-pub fn install_big_icon(hwnd: HWND) {
+/// Build an `HICON` from the embedded `.ico`, preferring the `prefer`-pixel
+/// entry and scaling it to `cx`×`cy`.
+pub fn ico_hicon(prefer: u32, cx: i32, cy: i32) -> *mut c_void {
     const ICO: &[u8] = include_bytes!("../assets/logo.ico");
     if ICO.len() < 6 {
-        return;
+        return std::ptr::null_mut();
     }
     let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
     let mut chosen: Option<(usize, usize)> = None;
@@ -90,7 +86,7 @@ pub fn install_big_icon(hwnd: HWND) {
         if bytes == 0 || off + bytes > ICO.len() {
             continue;
         }
-        if w == 32 {
+        if w == prefer {
             chosen = Some((off, bytes));
             break;
         }
@@ -98,22 +94,37 @@ pub fn install_big_icon(hwnd: HWND) {
             chosen = Some((off, bytes));
         }
     }
-    let Some((off, bytes)) = chosen else { return };
+    let Some((off, bytes)) = chosen else {
+        return std::ptr::null_mut();
+    };
     unsafe {
-        let hicon = CreateIconFromResourceEx(
+        CreateIconFromResourceEx(
             ICO[off..].as_ptr(),
             bytes as u32,
-            1,          // fIcon
+            1,           // fIcon
             0x0003_0000, // version 3
-            32,
-            32,
+            cx,
+            cy,
             0,
-        );
-        if !hicon.is_null() {
-            // WM_SETICON, ICON_BIG. Ownership of the HICON stays with us,
-            // which is fine — it lives for the whole process.
-            SendMessageW(hwnd, 0x0080, 1, hicon as isize);
-        }
+        )
+    }
+}
+
+/// Set a 32×32 `ICON_BIG` from the embedded .ico so the taskbar shows a
+/// crisp logo (winit only fills in the 16px `ICON_SMALL`).
+///
+/// `CreateIconFromResourceEx` expects a raw **DIB** icon resource
+/// (BITMAPINFOHEADER + XOR mask + AND mask), *not* a PNG-compressed
+/// `.ico` entry — so `assets/logo.ico` must keep its DIB payloads.
+pub fn install_big_icon(hwnd: HWND) {
+    let hicon = ico_hicon(32, 32, 32);
+    if hicon.is_null() {
+        return;
+    }
+    unsafe {
+        // WM_SETICON, ICON_BIG. Ownership of the HICON stays with us,
+        // which is fine — it lives for the whole process.
+        SendMessageW(hwnd, 0x0080, 1, hicon as isize);
     }
 }
 
@@ -170,6 +181,11 @@ pub fn find_panel(title: &str) -> HWND {
     unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) }
 }
 
+/// Find a window by its (already NUL-terminated) class name.
+pub fn find_window_by_class(class: *const u16) -> HWND {
+    unsafe { FindWindowW(class, std::ptr::null()) }
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
@@ -213,16 +229,11 @@ pub fn claim_single_instance() -> Option<SingleInstance> {
     }
 }
 
-/// Pull the already-running player forward: restore it if minimised, then
-/// activate it. The caller has just been launched by the user, so it still
-/// owns the foreground right and `SetForegroundWindow` is allowed to win.
-fn focus_running_instance() {
+/// Show a window (restoring it first if it was minimized) and give it the
+/// foreground.
+pub fn show_and_focus(hwnd: HWND) {
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
-    let hwnd = find_panel(dock::PANEL_TITLES[dock::MAIN]);
-    if hwnd.is_null() {
-        return;
-    }
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -231,6 +242,22 @@ fn focus_running_instance() {
         }
         SetForegroundWindow(hwnd);
     }
+}
+
+/// Pull the already-running player forward: restore it if minimised, then
+/// activate it. The caller has just been launched by the user, so it still
+/// owns the foreground right and `SetForegroundWindow` is allowed to win.
+fn focus_running_instance() {
+    // A player hidden in the tray has to leave that state first (its windows
+    // are hidden, and only the app itself can re-show the whole group).
+    if crate::tray::request_show() {
+        return;
+    }
+    let hwnd = find_panel(dock::PANEL_TITLES[dock::MAIN]);
+    if hwnd.is_null() {
+        return;
+    }
+    show_and_focus(hwnd);
 }
 
 /// Show/hide a window without changing its z-order or stealing focus.
