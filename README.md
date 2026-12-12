@@ -37,7 +37,7 @@
 
 ```bash
 # 编译
-cd C:/Users/Administrator/WorkBuddy/2026-12-11-18-40-08/tta-player
+cd <项目目录>   # 即本仓库根目录
 cargo build --release
 
 # 直接播放音频（可传多个文件 / 目录）
