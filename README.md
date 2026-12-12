@@ -1,5 +1,7 @@
 # tta-player — Rust 音乐播放器（支持千千静听 .skn 皮肤）
 
+[![CI](https://github.com/agang235/qianqian-jingting/actions/workflows/ci.yml/badge.svg)](https://github.com/agang235/qianqian-jingting/actions/workflows/ci.yml)
+
 用 Rust 实现的轻量音乐播放器：rodio 负责播放，egui 负责界面，并复用逆向出的 `.skn` 皮肤格式，把皮肤里的 `player_window` 背景图与按钮坐标直接映射到播放控制。
 
 ## 界面布局（对齐原版四窗口）
@@ -116,3 +118,9 @@ cargo build --release
 ## 说明
 
 这是“音乐播放 + 歌词对齐”的实现，不是完整复刻千千静听：解码器插件、均衡器、联网歌词下载、插件体系（ttp_flac.dll 等）尚未实现。歌词只实现了本地 `.lrc` 解析与滚动，不含网络下载与逐字唱（karaoke）模式。皮肤系统也只做了播放器主窗口 + 歌词配色，未覆盖 lyric/equalizer/playlist 子窗口的完整绘制。这些都可以作为下一步。
+
+## 开源许可
+
+本项目采用 [MIT 许可证](LICENSE)。
+
+> 一点说明：`assets/` 与 `icons/` 下的图标取自原版千千静听（TTPlayer）安装包中的 PE 资源，属第三方作品，MIT 许可仅覆盖本项目自身的代码；如需分发这些素材，请自行确认版权授权。
