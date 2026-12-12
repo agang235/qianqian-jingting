@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
@@ -148,8 +148,10 @@ impl PlayMode {
 }
 
 pub struct AudioEngine {
-    /// Kept alive for the lifetime of the stream.
-    _stream: OutputStream,
+    /// The mixer queue of the shared output device.
+    ///
+    /// The device itself lives on the audio thread (see [`device_handle`]),
+    /// so it is opened exactly once per process.
     sink: Sink,
     playlist: Vec<PathBuf>,
     current: Option<usize>,
@@ -192,6 +194,53 @@ pub const AUDIO_EXTS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "oga", "m4a", "aac", "wma", "opus", "aiff", "aif", "webm",
 ];
 
+/// Open the audio output device — once per process.
+///
+/// cpal keeps the WASAPI device enumerator in a process-wide `static`, while
+/// COM itself is initialised per thread. Looking the device up on a thread
+/// that later exits leaves the enumerator bound to a dead COM apartment, and
+/// the *next* lookup from another thread then dies with an access violation
+/// (`0xc0000005`) instead of returning an error.
+///
+/// The device is therefore opened on one long-lived thread that stays alive
+/// for the rest of the process, and the resulting handle is cached. Two
+/// things fall out of that: the sound card is opened exactly once no matter
+/// how many engines are created, and the enumerator never outlives the
+/// apartment it was created in.
+fn device_handle() -> Result<OutputStreamHandle, String> {
+    static HANDLE: OnceLock<Result<OutputStreamHandle, String>> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("audio-device".into())
+                .spawn(move || {
+                    // The stream has to outlive this scope — dropping it would
+                    // close the sound card and kill the mixer, which leaves
+                    // every sink waiting for a sound that never ends.
+                    let stream = match OutputStream::try_default() {
+                        Ok((stream, handle)) => {
+                            let _ = tx.send(Ok(handle));
+                            Some(stream)
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("no audio output device: {e}")));
+                            None
+                        }
+                    };
+                    let _stream = stream;
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                });
+            match spawned {
+                Ok(_) => rx.recv().unwrap_or_else(|_| Err("音频设备探测线程意外退出".into())),
+                Err(e) => Err(format!("无法启动音频设备线程: {e}")),
+            }
+        })
+        .clone()
+}
+
 pub fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -201,11 +250,9 @@ pub fn is_audio(path: &Path) -> bool {
 
 impl AudioEngine {
     pub fn new() -> Result<Self, String> {
-        let (stream, handle) = OutputStream::try_default()
-            .map_err(|e| format!("no audio output device: {e}"))?;
+        let handle = device_handle()?;
         let sink = Sink::try_new(&handle).map_err(|e| format!("create sink: {e}"))?;
         Ok(Self {
-            _stream: stream,
             sink,
             playlist: Vec::new(),
             current: None,
@@ -612,7 +659,3 @@ pub fn collect_audio(inputs: &[PathBuf]) -> Vec<PathBuf> {
     out.dedup();
     out
 }
-
-// Silence an unused-import lint if OutputStreamHandle is not directly named.
-#[allow(dead_code)]
-fn _handle_type(_h: &OutputStreamHandle) {}
