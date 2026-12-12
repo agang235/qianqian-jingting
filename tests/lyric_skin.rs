@@ -39,6 +39,12 @@ fn loads_all_lyric_skin_styles() {
 #[test]
 fn blue_dawn_colors_match_source() {
     let p = Path::new(r"C:\Program Files (x86)\千千静听\Skin\Blue Dawn.skn");
+    // 皮肤包是千千静听安装目录里的第三方素材，没有安装就没有，
+    // 此时跳过（与同文件其它用例一致），避免在没有该目录的机器上失败。
+    if !p.is_file() {
+        eprintln!("Blue Dawn skin not present, skipping");
+        return;
+    }
     let s = skin::load(p).expect("load Blue Dawn");
     let ly = s.lyric.expect("Blue Dawn has Lyric.xml");
     assert_eq!(skin::parse_color(ly.text.as_ref().unwrap()), Some((0x6d, 0x92, 0xba)));
