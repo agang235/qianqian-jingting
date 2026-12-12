@@ -1,5 +1,6 @@
 //! The three secondary windows: playlist, lyrics and equalizer.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use eframe::egui;
@@ -11,6 +12,7 @@ use crate::skin;
 use crate::skin::is_action_tag;
 use crate::dock;
 use crate::ui::eq_widget::{eq_board, eq_caption, eq_grid, eq_scale_column, eq_slider, eq_switch};
+use crate::ui::rowclick;
 use crate::meta::fmt_duration;
 use crate::ui::theme::{paint_hgrad, truncate_to_width};
 use crate::ui::{fmt_time, panel_frame};
@@ -363,7 +365,7 @@ impl PlayerApp {
 
         // Snapshot the rows first: the callbacks below mutate the playlist,
         // which would invalidate the borrow of `self.playlist`.
-        let rows: Vec<(usize, String, Option<String>, Option<String>, Option<Duration>, bool)> = self
+        let rows: Vec<(usize, PathBuf, String, Option<String>, Option<String>, Option<Duration>, bool)> = self
             .playlist
             .iter()
             .enumerate()
@@ -378,6 +380,7 @@ impl PlayerApp {
                     });
                 (
                     i,
+                    path.clone(),
                     title,
                     meta.and_then(|m| m.artist.clone()),
                     meta.and_then(|m| m.album.clone()),
@@ -391,7 +394,15 @@ impl PlayerApp {
         let playing = self.engine.as_ref().map(|e| !e.is_paused()).unwrap_or(false);
         let now = ui.input(|i| i.time) as f32;
 
+        // Double clicks are recognised here rather than through egui's
+        // `Response::double_clicked()`: egui counts clicks by time only, so
+        // clicking two different rows in quick succession would look like a
+        // double click on the second one and start it playing.
+        let max_delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        let mut clicks = self.playlist_click;
+
         let mut play: Option<usize> = None;
+        let mut select: Option<PathBuf> = None;
         let mut remove: Option<usize> = None;
 
         egui::ScrollArea::vertical()
@@ -399,10 +410,12 @@ impl PlayerApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row_w = ui.available_width();
-                for (i, title, artist, album, dur, pending) in rows {
+                for (i, path, title, artist, album, dur, pending) in rows {
                     let is_cur = current == Some(i);
+                    let is_sel = self.playlist_sel.as_deref() == Some(path.as_path());
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click());
+                    let resp = resp.on_hover_text("双击播放这一首");
                     let p = ui.painter_at(rect);
 
                     // Zebra striping keeps long lists readable. Painted as a
@@ -411,7 +424,19 @@ impl PlayerApp {
                     if i % 2 == 1 {
                         p.rect_filled(rect, 0.0, Color32::from_rgb(31, 34, 48));
                     }
-                    if resp.hovered() && !is_cur {
+                    // The picked-but-not-playing row: a quiet outline so it
+                    // is clear which track a single click selected.
+                    if is_sel && !is_cur {
+                        let sel_rect = rect.shrink2(egui::vec2(2.0, 1.0));
+                        p.rect_filled(sel_rect, 5.0, Color32::from_rgb(35, 47, 76));
+                        p.rect_stroke(
+                            sel_rect,
+                            5.0,
+                            egui::Stroke::new(1.0_f32, Color32::from_rgb(78, 112, 178)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.hovered() && !is_cur && !is_sel {
                         p.rect_filled(
                             rect.shrink2(egui::vec2(2.0, 1.0)),
                             5.0,
@@ -499,7 +524,7 @@ impl PlayerApp {
                     let text_left = rect.left() + 28.0;
                     let text_w = (rect.width() - 28.0 - 62.0).max(40.0);
                     let title_font = egui::FontId::proportional(12.5);
-                    let title_col = if is_cur {
+                    let title_col = if is_cur || is_sel {
                         Color32::from_rgb(236, 246, 255)
                     } else if resp.hovered() {
                         Color32::from_rgb(236, 240, 252)
@@ -595,17 +620,33 @@ impl PlayerApp {
                     if xresp.clicked() {
                         remove = Some(i);
                     } else if resp.clicked() {
-                        play = Some(i);
+                        // A single click only picks the row; playback follows
+                        // the double click, like the original 千千静听.
+                        let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) else {
+                            continue;
+                        };
+                        let time = ui.ctx().input(|i| i.time);
+                        match clicks.on_click(i, pos, time, max_delay) {
+                            rowclick::RowClick::Play => {
+                                select = Some(path.clone());
+                                play = Some(i);
+                            }
+                            rowclick::RowClick::Select => select = Some(path.clone()),
+                        }
                     }
                 }
             });
 
+        self.playlist_click = clicks;
         if let Some(i) = play {
             if let Some(e) = self.engine.as_mut() {
                 if let Err(err) = e.play_at(i) {
                     self.notify(err);
                 }
             }
+        }
+        if let Some(path) = select {
+            self.playlist_sel = Some(path);
         }
         if let Some(i) = remove {
             self.remove_track(i);
@@ -807,11 +848,18 @@ impl PlayerApp {
                             }
                             None => format!("共 {} 首", self.playlist.len()),
                         };
-                        ui.label(
-                            egui::RichText::new(summary)
-                                .size(9.5)
-                                .color(Color32::from_gray(122)),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(summary)
+                                    .size(9.5)
+                                    .color(Color32::from_gray(122)),
+                            );
+                            ui.label(
+                                egui::RichText::new("· 双击列表项播放")
+                                    .size(9.5)
+                                    .color(Color32::from_gray(98)),
+                            );
+                        });
                     }
                     ui.add_space(2.0);
                     ui.separator();

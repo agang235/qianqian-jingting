@@ -21,6 +21,7 @@ use crate::meta::MetaLoader;
 use crate::skin;
 use crate::skin::Skin;
 use crate::ui::install_chinese_font;
+use crate::ui::rowclick;
 use crate::ui::spectrum::{SpecParticle, SpectrumStyle};
 use crate::ui::theme::SPECTRUM_BARS;
 
@@ -91,6 +92,14 @@ pub struct PlayerApp {
     pub(crate) eq_preamp: f32,
     /// Background scanner for the tags/duration of every playlist track.
     pub(crate) meta: MetaLoader,
+    /// The playlist row the user picked with a single click. It is only
+    /// highlighted — playback follows the *double* click, like the original
+    /// 千千静听. Stored as a path so sorting, moving or removing rows does
+    /// not move the selection onto a different track.
+    pub(crate) playlist_sel: Option<PathBuf>,
+    /// Remembers the last click in the playlist so the next one can be
+    /// recognised as a double click (see [`crate::ui::rowclick`]).
+    pub(crate) playlist_click: rowclick::ClickMemory,
     /// When the current status message expires.
     pub(crate) status_until: Option<std::time::Instant>,
     /// Draw the loaded .skn skin instead of the hand-painted window.
@@ -165,6 +174,10 @@ impl PlayerApp {
         skin_path: Option<PathBuf>,
     ) -> Self {
         install_chinese_font(&cc.egui_ctx);
+        // egui's default double-click window is 300 ms, which is tight when
+        // the pointer has to travel across a list. A bit more slack makes
+        // "double-click a row to play it" feel reliable.
+        cc.egui_ctx.options_mut(|o| o.input_options.max_double_click_delay = 0.45);
 
         let (engine, engine_error) = match AudioEngine::new() {
             Ok(e) => (Some(e), String::new()),
@@ -199,6 +212,8 @@ impl PlayerApp {
             eq_bands: [0.0; 10],
             eq_preamp: 0.0,
             meta: MetaLoader::new(),
+            playlist_sel: None,
+            playlist_click: rowclick::ClickMemory::new(),
             status_until: None,
             skin_mode: false,
             pending_cmds: Vec::new(),
@@ -384,14 +399,19 @@ impl PlayerApp {
         if index >= self.playlist.len() {
             return;
         }
-        let name = self
-            .playlist
-            .get(index)
-            .and_then(|p| p.file_stem())
+        let Some(path) = self.playlist.get(index).cloned() else {
+            return;
+        };
+        let name = path
+            .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.playlist.remove(index);
         self.set_playlist();
+        // The selected row is gone — drop the selection with it.
+        if self.playlist_sel.as_deref() == Some(path.as_path()) {
+            self.playlist_sel = None;
+        }
         self.notify(format!("已移除: {name}"));
     }
 
@@ -1037,6 +1057,11 @@ impl eframe::App for PlayerApp {
         if cur != self.last_current {
             self.last_current = cur;
             self.auto_load_lyric();
+            // The selection follows the playing track, so the highlighted row
+            // is always the one you hear (unless you pick another one).
+            self.playlist_sel = cur
+                .and_then(|i| self.playlist.get(i))
+                .cloned();
         }
 
         // Round the OS windows (corners become truly see-through).

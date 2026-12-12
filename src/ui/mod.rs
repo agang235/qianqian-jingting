@@ -3,6 +3,7 @@
 pub mod eq_widget;
 pub mod main_panel;
 pub mod panels;
+pub mod rowclick;
 pub mod spectrum;
 pub mod theme;
 
