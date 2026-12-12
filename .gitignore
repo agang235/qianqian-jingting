@@ -1,0 +1,22 @@
+# Rust 构建产物
+/target/
+
+# 本地备份目录（ViewPort 改造前 / 高清图标替换前的快照）
+/.backup-before-*/
+
+# extract_icons.py 的输出目录（与 icons/ 内容重复，属可再生产物）
+/tools/icons/
+
+# 根目录的临时调试截图
+/full_radial.png
+/state_now.png
+
+# 测试用音频（版权素材，不入库）
+*.mp3
+
+# Windows / 编辑器杂项
+Thumbs.db
+Desktop.ini
+*.swp
+.idea/
+.vscode/

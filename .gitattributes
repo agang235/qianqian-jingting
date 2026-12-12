@@ -1,0 +1,11 @@
+# 文本文件统一以 LF 入库（工作区仍为 CRLF，符合 Windows 默认）
+* text=auto
+
+# 二进制素材必须字节一致（会被 include_bytes! 编译期嵌入）
+*.png binary
+*.ico binary
+*.mp3 binary
+*.skn binary
+*.zip binary
+*.exe binary
+*.dll binary
