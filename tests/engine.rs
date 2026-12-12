@@ -6,8 +6,13 @@
 //! The playback test additionally needs an audio output device — without one
 //! it reports the reason and skips instead of failing.
 
+// The engine modules are shared with the binary crate; the integration tests
+// only exercise part of their API, so unused methods are expected here.
+#![allow(dead_code)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -96,13 +101,8 @@ fn collect_audio_from_directory() {
 
 #[test]
 fn engine_loads_playlist_and_probes_duration() {
-    let mut engine = match AudioEngine::new() {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("audio device unavailable, skipping: {e}");
-            return;
-        }
-    };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     assert!(!files.is_empty(), "no sample audio files present");
     engine.set_playlist(files.clone());
@@ -142,18 +142,43 @@ fn engine_loads_playlist_and_probes_duration() {
     engine.set_volume(-1.0);
     assert_eq!(engine.volume(), 0.0);
 
-    // Seek is non-fatal.
-    let _ = engine.seek(Duration::from_secs(1));
+    // Seek moves the play head and keeps the position in sync with it.
+    engine.seek(Duration::from_millis(500)).expect("seek should succeed");
+    let after_seek = engine.position();
+    assert!(
+        after_seek >= Duration::from_millis(450) && after_seek < Duration::from_millis(900),
+        "position after seek is wrong: {after_seek:?}"
+    );
+
+    // Seeking past the end of the track clamps to its duration.
+    engine.seek(Duration::from_secs(60)).expect("seek should succeed");
+    assert!(
+        engine.position() <= engine.duration().unwrap(),
+        "seek must not pass the end of the track"
+    );
+
     engine.stop();
 }
 
 // ---------------------------------------------------------------- play modes
 
-/// Build an engine over the sample tracks, skipping the test when there is no
-/// audio device.
-fn engine_or_skip() -> Option<AudioEngine> {
+/// Serialises every test that touches the audio device.
+///
+/// Opening an output stream is not free, and a machine may only have one
+/// usable audio endpoint — CI runners usually expose a virtual one. Creating
+/// a dozen streams at once is a good way to make the Windows audio stack
+/// unhappy, so the tests take turns: the lock guarantees that at most one
+/// engine (and therefore one output stream) exists at any moment. It also
+/// keeps the stream on the thread that created it, which cpal requires.
+fn audio_slot() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Create an engine, or report why the test has to be skipped.
+fn new_engine() -> Option<AudioEngine> {
     match AudioEngine::new() {
-        Ok(e) => Some(e),
+        Ok(engine) => Some(engine),
         Err(e) => {
             eprintln!("audio device unavailable, skipping: {e}");
             None
@@ -184,7 +209,8 @@ fn play_mode_cycles_through_all_modes() {
 
 #[test]
 fn engine_reports_the_play_mode() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     assert_eq!(engine.mode(), PlayMode::Sequential);
     engine.set_mode(PlayMode::Shuffle);
     assert_eq!(engine.mode(), PlayMode::Shuffle);
@@ -193,7 +219,8 @@ fn engine_reports_the_play_mode() {
 
 #[test]
 fn sequential_mode_stops_after_the_last_track() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     let last = files.len() - 1;
     engine.set_playlist(files);
@@ -208,7 +235,8 @@ fn sequential_mode_stops_after_the_last_track() {
 
 #[test]
 fn loop_all_mode_wraps_around() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     let last = files.len() - 1;
     engine.set_playlist(files);
@@ -221,7 +249,8 @@ fn loop_all_mode_wraps_around() {
 
 #[test]
 fn loop_one_mode_repeats_the_same_track() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     engine.set_playlist(files);
     engine.play_at(1).expect("play_at should succeed");
@@ -233,7 +262,8 @@ fn loop_one_mode_repeats_the_same_track() {
 
 #[test]
 fn shuffle_mode_picks_another_track() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     if files.len() < 2 {
         return;
@@ -255,7 +285,8 @@ fn shuffle_mode_picks_another_track() {
 
 #[test]
 fn a_stopped_track_is_not_a_finished_one() {
-    let Some(mut engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(mut engine) = new_engine() else { return };
     let files: Vec<PathBuf> = sample_files().into_iter().filter(|p| p.is_file()).collect();
     engine.set_playlist(files);
     engine.play_at(0).expect("play_at should succeed");
@@ -267,7 +298,8 @@ fn a_stopped_track_is_not_a_finished_one() {
 
 #[test]
 fn engine_passes_the_equalizer_settings_through() {
-    let Some(engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(engine) = new_engine() else { return };
     let cfg = eq::EqConfig {
         enabled: true,
         bands: [3.0; eq::EQ_BANDS],
@@ -282,7 +314,8 @@ fn engine_passes_the_equalizer_settings_through() {
 
 #[test]
 fn engine_clamps_out_of_range_equalizer_gains() {
-    let Some(engine) = engine_or_skip() else { return };
+    let _slot = audio_slot();
+    let Some(engine) = new_engine() else { return };
     engine.set_eq_config(eq::EqConfig {
         enabled: true,
         bands: [40.0; eq::EQ_BANDS],

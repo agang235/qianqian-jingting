@@ -31,4 +31,9 @@ jobs:
         run: cargo build --release
 
       - name: Test
-        run: cargo test
+        # 串行执行：集成测试会打开真实的音频输出流。CI 机器只提供一个虚拟
+        # 音频端点，多个流同时出现会让 Windows 音频栈直接崩溃，因此同一时刻
+        # 只允许存在一个输出流。
+        run: cargo test -- --test-threads=1 --nocapture
+        env:
+          RUST_BACKTRACE: 1

@@ -161,6 +161,12 @@ pub struct AudioEngine {
     /// ticking for a few milliseconds after `pause()` returns. Freezing the
     /// value here keeps the displayed position perfectly still while paused.
     paused_at: Option<Duration>,
+    /// Offset of the current track within the sink clock.
+    ///
+    /// After a seek the sink is fed with a freshly decoded source, so its own
+    /// clock restarts at zero. The offset is added back when reporting the
+    /// position.
+    offset: Duration,
     /// True after an explicit stop — distinguishes "user stopped" from
     /// "the track ended", which look identical to the sink.
     stopped: bool,
@@ -206,6 +212,7 @@ impl AudioEngine {
             volume: 1.0,
             paused: false,
             paused_at: None,
+            offset: Duration::ZERO,
             stopped: false,
             duration: None,
             current_meta: TrackMeta::default(),
@@ -294,11 +301,12 @@ impl AudioEngine {
     /// Playback position, taken from rodio's own sink clock. It advances with
     /// the audio and freezes while paused — no wall-clock drift.
     pub fn position(&self) -> Duration {
-        if self.paused {
+        let base = if self.paused {
             self.paused_at.unwrap_or(Duration::ZERO)
         } else {
             self.sink.get_pos()
-        }
+        };
+        self.offset + base
     }
 
     /// The current play mode.
@@ -346,6 +354,7 @@ impl AudioEngine {
             self.duration = None;
             self.current_meta = TrackMeta::default();
             self.stopped = true;
+            self.offset = Duration::ZERO;
             return Ok(());
         }
         let path = self.playlist[index].clone();
@@ -374,6 +383,7 @@ impl AudioEngine {
         self.paused = false;
         self.paused_at = None;
         self.stopped = false;
+        self.offset = Duration::ZERO;
         Ok(())
     }
 
@@ -415,31 +425,76 @@ impl AudioEngine {
         self.sink.clear();
         self.paused = false;
         self.paused_at = None;
+        self.offset = Duration::ZERO;
         // Remember that the user stopped: the sink looks empty either way.
         self.stopped = true;
     }
 
-    /// Seek to `target`. rodio forwards the seek down to the decoder, so
-    /// formats that support it jump precisely; the rest report an error the
-    /// user can see.
+    /// Seek to `target`.
+    ///
+    /// The decoder is reopened and positioned **on the calling thread**, then
+    /// handed to the sink. rodio's own `Sink::try_seek` runs the seek on the
+    /// audio thread instead, where a decoder that misbehaves can only panic —
+    /// and a panic inside the audio callback takes the whole process with it.
+    /// Seeking here keeps the failure local and reportable.
     pub fn seek(&mut self, target: Duration) -> Result<(), String> {
-        if self.current.is_none() {
+        let Some(index) = self.current else {
             return Ok(());
-        }
+        };
+        let Some(path) = self.playlist.get(index).cloned() else {
+            return Ok(());
+        };
         let max = self.duration.unwrap_or(Duration::MAX);
         let target = target.min(max);
-        match self.sink.try_seek(target) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let msg = match e {
-                    rodio::source::SeekError::NotSupported { .. } => "此格式不支持拖动定位".to_string(),
-                    rodio::source::SeekError::Other(m) => format!("定位失败: {m}"),
-                    _ => "定位失败".to_string(),
-                };
-                self.notice(msg.clone());
-                Err(msg)
-            }
+
+        let file = File::open(&path).map_err(|e| format!("打开 {} 失败: {e}", path.display()))?;
+        let mut decoder = Decoder::new(BufReader::new(file))
+            .map_err(|e| format!("解码 {} 失败: {e}", path.display()))?;
+
+        // A few decoders compute `required_ts - actual_ts` on unsigned
+        // numbers; when the seek overshoots, that subtraction panics. Catch it
+        // and turn it into an ordinary error instead of a dead process.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.try_seek(target)
+        }))
+        .unwrap_or_else(|_| {
+            Err(rodio::source::SeekError::NotSupported {
+                underlying_source: "decoder",
+            })
+        });
+
+        if let Err(e) = outcome {
+            let msg = match e {
+                rodio::source::SeekError::NotSupported { .. } => "此格式不支持拖动定位".to_string(),
+                rodio::source::SeekError::Other(m) => format!("定位失败: {m}"),
+                _ => "定位失败".to_string(),
+            };
+            self.notice(msg.clone());
+            return Err(msg);
         }
+
+        let sample_rate = decoder.sample_rate();
+        let channels = decoder.channels();
+        let converted = decoder.convert_samples::<f32>();
+        let equalised = EqSource::new(converted, self.eq.clone());
+        let tapped = TapSource {
+            inner: equalised,
+            tap: self.spectrum.clone(),
+            channels,
+            acc: 0.0,
+            acc_n: 0,
+        };
+
+        self.sample_rate = sample_rate;
+        self.sink.clear();
+        self.sink.append(tapped);
+        if !self.paused {
+            self.sink.play();
+        }
+        self.paused_at = None;
+        self.stopped = false;
+        self.offset = target;
+        Ok(())
     }
 
     /// Jump forward/backward by `delta_secs` (negative = backwards).
