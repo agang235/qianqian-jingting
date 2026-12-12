@@ -42,6 +42,7 @@ extern "system" {
     pub fn ShowWindow(hwnd: HWND, command: i32) -> i32;
     pub fn IsIconic(hwnd: HWND) -> i32;
     pub fn SetForegroundWindow(hwnd: HWND) -> i32;
+    pub fn GetForegroundWindow() -> HWND;
     pub fn SetWindowPos(
         hwnd: HWND,
         after: HWND,
@@ -237,6 +238,34 @@ pub fn set_window_shown(hwnd: HWND, shown: bool) {
     // SW_HIDE = 0, SW_SHOWNA = 8 (show-no-activate).
     unsafe {
         ShowWindow(hwnd, if shown { 8 } else { 0 });
+    }
+}
+
+/// Handle of the window that currently owns the foreground.
+pub fn foreground_hwnd() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+/// Lift a window to the top of the Z-order **without** activating it.
+///
+/// The player is four independent OS windows; when the user comes back to the
+/// app Windows only raises the window they clicked, leaving the rest of the
+/// group buried behind whatever app was in front. Re-raising the siblings on
+/// the foreground transition keeps the group together.
+pub fn raise_window(hwnd: HWND) {
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(), // HWND_TOP
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
     }
 }
 

@@ -110,6 +110,10 @@ pub struct PlayerApp {
     pub(crate) icon_sent: [bool; 4],
     /// hwnd that already got a 32×32 `ICON_BIG` (re-applied if it changes).
     pub(crate) icon_big_hwnd: [isize; 4],
+    /// True while the whole panel group is already raised to the top of the
+    /// Z-order (set when one of our windows gains the foreground, cleared as
+    /// soon as another app owns it).
+    pub(crate) group_in_front: bool,
 }
 
 
@@ -178,6 +182,7 @@ impl PlayerApp {
             },
             icon_sent: [false; 4],
             icon_big_hwnd: [0; 4],
+            group_in_front: false,
         };
         // HD icon set: `logo.png` is the 256×256 master (title-bar texture),
         // `logo_32.png` the dedicated 32×32 render used for the window icon.
@@ -935,6 +940,68 @@ impl eframe::App for PlayerApp {
 
         // Round the OS windows (corners become truly see-through).
         self.apply_rounded_regions(ctx);
+
+        // Keep the four windows in one Z-order group. Bringing the app back
+        // from behind another program activates only the window the user
+        // touched, so the docked panels used to stay buried until clicked one
+        // by one; on the foreground transition we re-raise them above the
+        // window we just came from (without stealing activation).
+        #[cfg(target_os = "windows")]
+        {
+            let fg = win32::foreground_hwnd();
+            let mut ours = false;
+            if !fg.is_null() {
+                for title in dock::PANEL_TITLES {
+                    let h = win32::find_panel(title);
+                    if !h.is_null() && h == fg {
+                        ours = true;
+                        break;
+                    }
+                }
+            }
+            if ours {
+                let main_min = ctx.input(|i| {
+                    i.raw
+                        .viewports
+                        .get(&dock::viewport_id(dock::MAIN))
+                        .and_then(|v| v.minimized)
+                        .unwrap_or(false)
+                });
+                // While the main window sits minimized the panels are hidden,
+                // so keep the latch open: the raise happens once it is
+                // restored, on the next frame.
+                if !main_min {
+                    if !self.group_in_front {
+                        // Children first, MAIN last: the main window ends up
+                        // on top of its own panels where they overlap.
+                        for i in 0..dock::N_PANELS {
+                            if i == dock::MAIN {
+                                continue;
+                            }
+                            let shown = match i {
+                                dock::PLAYLIST => self.show_playlist,
+                                dock::LYRIC => self.show_lyric,
+                                _ => self.show_equalizer,
+                            };
+                            if !shown {
+                                continue;
+                            }
+                            let h = win32::find_panel(dock::PANEL_TITLES[i]);
+                            if !h.is_null() {
+                                win32::raise_window(h);
+                            }
+                        }
+                        let h = win32::find_panel(dock::PANEL_TITLES[dock::MAIN]);
+                        if !h.is_null() {
+                            win32::raise_window(h);
+                        }
+                    }
+                    self.group_in_front = true;
+                }
+            } else {
+                self.group_in_front = false;
+            }
+        }
 
         // Periodic layout autosave (also saved on main-window close), so a
         // hard kill still resumes roughly where the user left things.
