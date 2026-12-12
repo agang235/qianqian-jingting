@@ -137,7 +137,7 @@ fn ui_playlist_empty(ui: &mut egui::Ui) {
 
 
 impl PlayerApp {
-    pub(crate) fn ui_skin(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(crate) fn ui_skin(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, show: &mut bool) {
         let Some(loaded) = self.loaded.as_mut() else { return; };
         let scale = loaded.scale;
         let size = loaded.bg_size * scale;
@@ -291,6 +291,9 @@ impl PlayerApp {
         if let Some(tag) = click_action {
             self.control_action(&tag);
         }
+        // A skin may not have its own close button, but the OS close path
+        // still routes here, so the prompt has to be paintable in skin mode.
+        self.paint_close_dialog(ui, ctx, show);
     }
 
 

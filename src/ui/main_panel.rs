@@ -5,7 +5,7 @@ use eframe::egui;
 use egui::viewport::ViewportCommand;
 use egui::{Color32, Rect, Vec2};
 
-use crate::app::PlayerApp;
+use crate::app::{CloseAction, PlayerApp};
 use crate::audio::PlayMode;
 use crate::audio::collect_audio;
 use crate::dock;
@@ -226,16 +226,16 @@ impl PlayerApp {
                     .show(ctx, |ui| {
                         self.handle_dropped_files(ctx);
                         if skin_mode {
-                            self.ui_skin(ui, ctx);
+                            self.ui_skin(ui, ctx, &mut show);
                         } else {
                             self.ui_main(ctx, ui, &mut show);
                         }
                     });
-                // OS-level close (taskbar "关闭窗口" / Alt+F4) has to behave
-                // like our own × — otherwise the window goes away while the
-                // process and the docked panels stay alive.
+                // OS-level close (taskbar "关闭窗口" / Alt+F4) goes through the
+                // same rule as our own × — otherwise the window goes away
+                // while the process and the docked panels stay alive.
                 if ctx.input(|i| i.viewport().close_requested()) {
-                    show = false;
+                    self.request_close(ctx, &mut show);
                 }
             },
         );
@@ -245,6 +245,21 @@ impl PlayerApp {
         if !show {
             self.save_layout();
             std::process::exit(0);
+        }
+    }
+
+
+    /// React to a close gesture on the main window: quit, minimize to the
+    /// taskbar, or ask first (the QQ-style prompt).
+    pub(crate) fn request_close(&mut self, ctx: &egui::Context, show: &mut bool) {
+        match self.close_action {
+            CloseAction::Exit => *show = false,
+            CloseAction::Minimize => {
+                ctx.send_viewport_cmd_to(dock::viewport_id(dock::MAIN), ViewportCommand::Minimized(true));
+            }
+            CloseAction::Ask => {
+                self.close_ask = true;
+            }
         }
     }
 
@@ -278,6 +293,181 @@ impl PlayerApp {
         self.paint_mid(ui, mid_rect);
         self.paint_progress(ui, prog_rect);
         self.paint_ctrl(ui, ctrl_rect);
+        self.paint_close_dialog(ui, ctx, show);
+    }
+
+
+    /// The QQ-style prompt shown when the user hits `×` (or the taskbar's
+    /// "关闭窗口") the first time.
+    ///
+    /// Painted last inside the window so a scrim can swallow the clicks meant
+    /// for the player underneath: "最小化到任务栏" keeps everything alive and
+    /// just hides the window, "退出程序" really quits. Ticking "记住我的选择"
+    /// stores the answer in the layout file, so the prompt never comes back
+    /// until the user clears it there (or deletes the file).
+    pub(crate) fn paint_close_dialog(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, show: &mut bool) {
+        if !self.close_ask {
+            return;
+        }
+        let p = ui.painter().clone();
+        let full = ctx.screen_rect();
+
+        // Dim + block everything behind.
+        p.rect_filled(full, 0.0, Color32::from_black_alpha(150));
+        let scrim = ui.interact(full, egui::Id::new("close_scrim"), egui::Sense::click());
+        if scrim.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.close_ask = false;
+            return;
+        }
+
+        let card_w = (full.width() - 52.0).clamp(236.0, 278.0);
+        let card_h = 140.0;
+        let card = Rect::from_center_size(full.center(), egui::vec2(card_w, card_h));
+
+        // Shadow, body, header strip, hairline, border.
+        p.rect_filled(
+            Rect::from_min_size(card.min + egui::vec2(0.0, 3.0), card.size()).expand(2.0),
+            8.0,
+            Color32::from_black_alpha(110),
+        );
+        p.rect_filled(card, 6.0, Color32::from_rgb(24, 28, 54));
+        let head = Rect::from_min_size(card.min, egui::vec2(card.width(), 25.0));
+        p.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, Color32::from_rgb(46, 54, 96));
+        p.line_segment(
+            [head.left_bottom(), head.right_bottom()],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(8, 10, 24)),
+        );
+        p.line_segment(
+            [head.left_center(), head.right_center()],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(70, 84, 140)),
+        );
+        p.rect_stroke(
+            card,
+            6.0,
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(104, 124, 190)),
+            egui::StrokeKind::Inside,
+        );
+
+        p.text(
+            egui::pos2(head.left() + 11.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "关闭千千静听",
+            egui::FontId::proportional(12.5),
+            C_TEXT,
+        );
+        p.text(
+            egui::pos2(card.left() + 12.0, head.bottom() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "要退出程序，还是最小化到任务栏？",
+            egui::FontId::proportional(11.5),
+            C_TEXT_DIM,
+        );
+
+        // "记住我的选择" tick box.
+        let cb_box = Rect::from_min_size(
+            egui::pos2(card.left() + 12.0, head.bottom() + 30.0),
+            egui::vec2(12.0, 12.0),
+        );
+        let cb = ui.interact(
+            Rect::from_min_size(cb_box.min - egui::vec2(2.0, 2.0), egui::vec2(cb_box.width() + 170.0, 16.0)),
+            egui::Id::new("close_remember"),
+            egui::Sense::click(),
+        );
+        if cb.clicked() {
+            self.close_ask_remember = !self.close_ask_remember;
+        }
+        p.rect_filled(cb_box, 2.0, if self.close_ask_remember {
+            Color32::from_rgb(72, 108, 190)
+        } else {
+            Color32::from_rgb(18, 22, 42)
+        });
+        p.rect_stroke(
+            cb_box,
+            2.0,
+            egui::Stroke::new(
+                1.0_f32,
+                if cb.hovered() {
+                    Color32::from_rgb(150, 176, 240)
+                } else {
+                    Color32::from_rgb(96, 116, 180)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if self.close_ask_remember {
+            let c = cb_box.center();
+            let k = 3.0f32;
+            let stroke = egui::Stroke::new(1.5_f32, Color32::from_rgb(235, 242, 255));
+            p.line_segment([c + egui::vec2(-k, 0.4), c + egui::vec2(-0.6, k)], stroke);
+            p.line_segment([c + egui::vec2(-0.6, k), c + egui::vec2(k + 0.4, -k + 0.2)], stroke);
+        }
+        p.text(
+            egui::pos2(cb_box.right() + 7.0, cb_box.center().y),
+            egui::Align2::LEFT_CENTER,
+            "记住我的选择，下次不再提示",
+            egui::FontId::proportional(11.0),
+            if cb.hovered() { C_TEXT } else { C_TEXT_DIM },
+        );
+
+        // Two buttons along the bottom: minimize (accent) / quit (danger).
+        let bw = (card.width() - 24.0 - 8.0) * 0.5;
+        let bh = 23.0;
+        let by = card.bottom() - 11.0 - bh;
+        let br1 = Rect::from_min_size(egui::pos2(card.left() + 12.0, by), egui::vec2(bw, bh));
+        let br2 = Rect::from_min_size(egui::pos2(br1.right() + 8.0, by), egui::vec2(bw, bh));
+
+        let r1 = ui.interact(br1, egui::Id::new("close_min"), egui::Sense::click());
+        let hot1 = r1.hovered();
+        paint_vgrad(
+            &p,
+            br1,
+            if hot1 { Color32::from_rgb(52, 68, 116) } else { Color32::from_rgb(26, 34, 64) },
+            if hot1 { Color32::from_rgb(34, 46, 86) } else { Color32::from_rgb(18, 24, 50) },
+        );
+        p.rect_stroke(br1, 3.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(74, 94, 150)), egui::StrokeKind::Inside);
+        p.text(
+            br1.center(),
+            egui::Align2::CENTER_CENTER,
+            "最小化到任务栏",
+            egui::FontId::proportional(11.5),
+            if hot1 { Color32::from_rgb(190, 216, 255) } else { Color32::from_rgb(146, 194, 255) },
+        );
+
+        let r2 = ui.interact(br2, egui::Id::new("close_exit"), egui::Sense::click());
+        let hot2 = r2.hovered();
+        paint_vgrad(
+            &p,
+            br2,
+            if hot2 { Color32::from_rgb(126, 46, 52) } else { Color32::from_rgb(70, 30, 36) },
+            if hot2 { Color32::from_rgb(96, 32, 38) } else { Color32::from_rgb(44, 18, 24) },
+        );
+        p.rect_stroke(br2, 3.0, egui::Stroke::new(1.0_f32, Color32::from_rgb(158, 76, 84)), egui::StrokeKind::Inside);
+        p.text(
+            br2.center(),
+            egui::Align2::CENTER_CENTER,
+            "退出程序",
+            egui::FontId::proportional(11.5),
+            if hot2 { Color32::from_rgb(255, 214, 214) } else { Color32::from_rgb(255, 178, 178) },
+        );
+
+        if r1.clicked() {
+            if self.close_ask_remember {
+                self.close_action = CloseAction::Minimize;
+                self.save_layout();
+            }
+            self.close_ask = false;
+            ctx.send_viewport_cmd_to(dock::viewport_id(dock::MAIN), ViewportCommand::Minimized(true));
+        }
+        if r2.clicked() {
+            if self.close_ask_remember {
+                self.close_action = CloseAction::Exit;
+                self.save_layout();
+            }
+            self.close_ask = false;
+            *show = false;
+        }
+        // Keep repainting while the prompt is up (nothing else may animate).
+        ctx.request_repaint();
     }
 
 
@@ -286,6 +476,10 @@ impl PlayerApp {
     /// Space plays/pauses, the arrow keys seek and change the volume, Ctrl
     /// plus an arrow switches track, and the letter keys toggle the panels.
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
+        // The close prompt owns the keyboard while it is up.
+        if self.close_ask {
+            return;
+        }
         // A focused widget (an open combo box, for instance) keeps the keys.
         if ui.ctx().memory(|m| m.focused()).is_some() {
             return;
@@ -472,7 +666,7 @@ impl PlayerApp {
                     1 => {
                         ctx.send_viewport_cmd_to(vp, ViewportCommand::Maximized(!maximized));
                     }
-                    _ => *show = false,
+                    _ => self.request_close(ctx, show),
                 }
             }
         }

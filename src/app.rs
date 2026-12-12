@@ -28,6 +28,34 @@ use crate::ui::theme::SPECTRUM_BARS;
 use crate::win32;
 
 
+/// What closing the main window (`×`, taskbar "关闭窗口", `Alt+F4`) should do.
+///
+/// `Ask` shows the QQ-style prompt — minimize to the taskbar or quit for real —
+/// and is what a fresh install starts with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CloseAction {
+    Ask,
+    Minimize,
+    Exit,
+}
+
+impl CloseAction {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "询问",
+            Self::Minimize => "最小化",
+            Self::Exit => "退出",
+        }
+    }
+
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        [Self::Ask, Self::Minimize, Self::Exit]
+            .into_iter()
+            .find(|a| a.label() == label)
+    }
+}
+
+
 pub struct LoadedSkin {
     pub(crate) skin: Skin,
     pub(crate) background: Option<TextureHandle>,
@@ -114,6 +142,13 @@ pub struct PlayerApp {
     /// Z-order (set when one of our windows gains the foreground, cleared as
     /// soon as another app owns it).
     pub(crate) group_in_front: bool,
+    /// Remembered answer to "close or minimize?".
+    pub(crate) close_action: CloseAction,
+    /// Whether the close prompt is on screen right now.
+    pub(crate) close_ask: bool,
+    /// State of the prompt's "记住我的选择" tick box (not persisted: it is the
+    /// answer for the *next* close, and only matters when it is ticked).
+    pub(crate) close_ask_remember: bool,
 }
 
 
@@ -183,6 +218,9 @@ impl PlayerApp {
             icon_sent: [false; 4],
             icon_big_hwnd: [0; 4],
             group_in_front: false,
+            close_action: CloseAction::Ask,
+            close_ask: false,
+            close_ask_remember: false,
         };
         // HD icon set: `logo.png` is the 256×256 master (title-bar texture),
         // `logo_32.png` the dedicated 32×32 render used for the window icon.
@@ -568,6 +606,8 @@ impl PlayerApp {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>(),
             "current": self.engine.as_ref().and_then(|e| e.current_index()),
+            // What the × / taskbar close does next time.
+            "close_action": self.close_action.label(),
         });
         if let Ok(text) = serde_json::to_string(&data) {
             let _ = std::fs::write(path, text);
@@ -646,6 +686,11 @@ impl PlayerApp {
         }
         if let Some(g) = v.get("eq_preamp").and_then(|n| n.as_f64()) {
             self.eq_preamp = (g as f32).clamp(-12.0, 12.0);
+        }
+        if let Some(label) = v.get("close_action").and_then(|s| s.as_str()) {
+            if let Some(a) = CloseAction::from_label(label) {
+                self.close_action = a;
+            }
         }
         self.dock.restore(&pos, &docked);
         if let Some(e) = self.engine.as_mut() {
