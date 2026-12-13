@@ -232,10 +232,10 @@ pub fn start_menu_uninstall_link() -> Option<PathBuf> {
 
 /// Write one `.lnk` shell link.
 ///
-/// `icon` is the loose `logo.ico` dropped next to the installed exe — the
-/// executable itself carries no resource icon (the window icon is set at
-/// runtime), so pointing the shortcut at the .ico is what gives it the round
-/// TTPlayer logo in Explorer, the taskbar and the start menu.
+/// `icon` is normally the exe itself (index 0): `build.rs` compiles
+/// `assets/logo.ico` into the PE resource section, so hiding the icon behind a
+/// separate loose `.ico` file is no longer necessary — shortcut, taskbar and
+/// file all resolve to the same embedded image.
 unsafe fn write_link(
     link: &Path,
     target: &Path,
@@ -338,7 +338,7 @@ fn reg_write_dwords(key: usize, values: &[(&str, u32)]) {
 }
 
 /// Add (or refresh) the "设置 → 应用" entry.
-fn register_uninstall(dir: &Path, exe: &Path, ico: &Path, exe_bytes: u64) -> Result<(), String> {
+fn register_uninstall(dir: &Path, exe: &Path, exe_bytes: u64) -> Result<(), String> {
     let sub = wide(UNINSTALL_KEY);
     let mut key: usize = 0;
     let mut disp: u32 = 0;
@@ -367,7 +367,7 @@ fn register_uninstall(dir: &Path, exe: &Path, ico: &Path, exe_bytes: u64) -> Res
             ("DisplayVersion", VERSION),
             ("Publisher", PUBLISHER),
             ("InstallLocation", &dir.display().to_string()),
-            ("DisplayIcon", &format!("{},0", ico.display())),
+            ("DisplayIcon", &format!("{},0", exe.display())),
             ("UninstallString", &uninstall_cmd),
             ("QuietUninstallString", &uninstall_cmd),
             ("Comments", "千千静听复刻版：Rust + egui 实现的 TTPlayer 风格播放器"),
@@ -439,9 +439,10 @@ pub fn install(
         std::fs::rename(&tmp, &exe).map_err(|e| format!("写入程序文件失败：{e}"))?;
     }
 
-    // Loose .ico for the shortcuts / "Apps & features" entry.
-    let ico = dir.join("logo.ico");
-    let _ = std::fs::write(&ico, include_bytes!("../assets/logo.ico"));
+    // No loose .ico any more: `build.rs` embeds the icon into the executable,
+    // so the shortcuts take it straight from there and the exe, the Start menu
+    // and the taskbar finally show the same logo.
+    let icon = exe.clone();
 
     if inherit_layout {
         let target = dir.join("tta-player-layout.json");
@@ -454,10 +455,9 @@ pub fn install(
 
     if desktop || start_menu {
         progress("正在创建快捷方式…");
-        let icon = if ico.exists() { Some(ico.as_path()) } else { None };
         if desktop {
             if let Some(link) = desktop_link() {
-                unsafe { write_link(&link, &exe, None, APP_NAME, icon)? };
+                unsafe { write_link(&link, &exe, None, APP_NAME, Some(&icon))? };
             }
         }
         if start_menu {
@@ -465,7 +465,7 @@ pub fn install(
                 std::fs::create_dir_all(&dir_link)
                     .map_err(|e| format!("无法创建开始菜单文件夹：{e}"))?;
                 if let Some(link) = start_menu_link() {
-                    unsafe { write_link(&link, &exe, None, APP_NAME, icon)? };
+                    unsafe { write_link(&link, &exe, None, APP_NAME, Some(&icon))? };
                 }
                 if let Some(link) = start_menu_uninstall_link() {
                     unsafe {
@@ -474,7 +474,7 @@ pub fn install(
                             &exe,
                             Some("--uninstall"),
                             &format!("卸载{APP_NAME}"),
-                            icon,
+                            Some(&icon),
                         )?
                     };
                 }
@@ -484,7 +484,7 @@ pub fn install(
 
     progress("正在登记卸载信息…");
     let size = std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0);
-    register_uninstall(&dir, &exe, &ico, size)?;
+    register_uninstall(&dir, &exe, size)?;
 
     progress("安装完成");
     Ok(())
@@ -537,7 +537,8 @@ pub fn uninstall() -> Result<(), String> {
         let sub = wide(UNINSTALL_KEY);
         RegDeleteTreeW(HKEY_CURRENT_USER, sub.as_ptr());
     }
-    // Also drop a stray copy of the loose icon.
+    // Builds before the icon moved into the exe dropped a loose `logo.ico`
+    // here; clean it up if an old install left one behind.
     remove_file_if_exists(&dir.join("logo.ico"));
 
     // ~3 s, then a second attempt ~4 s later in case antivirus held the file.
