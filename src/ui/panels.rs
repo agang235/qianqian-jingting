@@ -415,8 +415,29 @@ impl PlayerApp {
                     let is_sel = self.playlist_sel.as_deref() == Some(path.as_path());
                     let (rect, resp) =
                         ui.allocate_exact_size(egui::vec2(row_w, ROW_H), egui::Sense::click());
-                    let resp = resp.on_hover_text("双击播放这一首");
                     let p = ui.painter_at(rect);
+
+                    // The delete tile lives inside the row but is registered
+                    // *after* it, and egui only ever marks the topmost widget
+                    // as hovered — so putting the pointer on the tile would
+                    // clear the row's own hover and the tile would blink out
+                    // from under the cursor. Treat "on the tile" as "on the
+                    // row" for every hover-dependent paint below.
+                    let tile = Rect::from_center_size(
+                        egui::pos2(rect.right() - 12.0, rect.center().y),
+                        egui::vec2(17.0, 17.0),
+                    );
+                    let tile_resp = ui
+                        .interact(tile, egui::Id::new(("pl_del", i)), egui::Sense::click())
+                        .on_hover_text("从播放列表移除");
+                    let row_hover = resp.hovered() || tile_resp.hovered();
+                    // Tooltip belongs to the row only; while the pointer sits on
+                    // the tile the hint must describe deletion instead.
+                    let resp = if tile_resp.hovered() {
+                        resp
+                    } else {
+                        resp.on_hover_text("双击播放这一首")
+                    };
 
                     // Zebra striping keeps long lists readable. Painted as a
                     // solid colour: low-alpha fills get gamma-boosted by the
@@ -436,7 +457,7 @@ impl PlayerApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if resp.hovered() && !is_cur && !is_sel {
+                    if row_hover && !is_cur && !is_sel {
                         p.rect_filled(
                             rect.shrink2(egui::vec2(2.0, 1.0)),
                             5.0,
@@ -526,7 +547,7 @@ impl PlayerApp {
                     let title_font = egui::FontId::proportional(12.5);
                     let title_col = if is_cur || is_sel {
                         Color32::from_rgb(236, 246, 255)
-                    } else if resp.hovered() {
+                    } else if row_hover {
                         Color32::from_rgb(236, 240, 252)
                     } else {
                         Color32::from_rgb(210, 218, 236)
@@ -574,17 +595,10 @@ impl PlayerApp {
                             Color32::from_gray(120)
                         },
                     );
-                    let xr = Rect::from_center_size(
-                        egui::pos2(rect.right() - 12.0, rect.center().y),
-                        egui::vec2(17.0, 17.0),
-                    );
-                    let xresp = ui
-                        .interact(xr, egui::Id::new(("pl_del", i)), egui::Sense::click())
-                        .on_hover_text("从播放列表移除");
-                    if resp.hovered() {
+                    if row_hover {
                         // Small rounded tile with a hand-drawn ×: neutral while
                         // idle, red once the pointer is actually on it.
-                        let hot = xresp.hovered();
+                        let hot = tile_resp.hovered();
                         let (fill, edge, mark) = if hot {
                             (
                                 Color32::from_rgb(154, 46, 54),
@@ -598,14 +612,14 @@ impl PlayerApp {
                                 Color32::from_rgb(168, 176, 200),
                             )
                         };
-                        p.rect_filled(xr, 4.0, fill);
+                        p.rect_filled(tile, 4.0, fill);
                         p.rect_stroke(
-                            xr,
+                            tile,
                             4.0,
                             egui::Stroke::new(1.0_f32, edge),
                             egui::StrokeKind::Inside,
                         );
-                        let c = xr.center();
+                        let c = tile.center();
                         let k = 3.1;
                         let st = egui::Stroke::new(1.4_f32, mark);
                         p.line_segment(
@@ -617,7 +631,7 @@ impl PlayerApp {
                             st,
                         );
                     }
-                    if xresp.clicked() {
+                    if tile_resp.clicked() {
                         remove = Some(i);
                     } else if resp.clicked() {
                         // A single click only picks the row; playback follows
