@@ -292,6 +292,10 @@ impl PlayerApp {
         self.paint_progress(ui, prog_rect);
         self.paint_ctrl(ui, ctrl_rect);
         self.paint_close_dialog(ui, ctx, show);
+        // The first-run install card sits above everything, including the
+        // close prompt.
+        #[cfg(target_os = "windows")]
+        self.paint_install_dialog(ui, ctx);
     }
 
 
@@ -477,6 +481,11 @@ impl PlayerApp {
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
         // The close prompt owns the keyboard while it is up.
         if self.close_ask {
+            return;
+        }
+        // So does the first-run install card.
+        #[cfg(target_os = "windows")]
+        if self.install_ask {
             return;
         }
         // A focused widget (an open combo box, for instance) keeps the keys.

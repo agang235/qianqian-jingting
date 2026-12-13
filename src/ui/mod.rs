@@ -1,6 +1,8 @@
 //! Shared UI helpers and the sub-modules that draw the panels.
 
 pub mod eq_widget;
+#[cfg(target_os = "windows")]
+pub mod install_wizard;
 pub mod main_panel;
 pub mod panels;
 pub mod rowclick;

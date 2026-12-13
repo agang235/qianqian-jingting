@@ -26,6 +26,8 @@ use crate::ui::spectrum::{SpecParticle, SpectrumStyle};
 use crate::ui::theme::SPECTRUM_BARS;
 
 #[cfg(target_os = "windows")]
+use crate::install;
+#[cfg(target_os = "windows")]
 use crate::win32;
 
 
@@ -54,6 +56,46 @@ impl CloseAction {
             .into_iter()
             .find(|a| a.label() == label)
     }
+}
+
+
+/// What the first-run "安装千千静听" card ended up doing. Persisted in the
+/// layout file so the question is asked exactly once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InstallChoice {
+    /// Never answered: ask again next launch.
+    Ask,
+    /// "直接使用便携版" — do not bring the card up again.
+    Portable,
+    /// The program was installed by us.
+    Installed,
+}
+
+impl InstallChoice {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "询问",
+            Self::Portable => "便携",
+            Self::Installed => "已安装",
+        }
+    }
+
+    pub(crate) fn from_label(label: &str) -> Option<Self> {
+        [Self::Ask, Self::Portable, Self::Installed]
+            .into_iter()
+            .find(|c| c.label() == label)
+    }
+}
+
+
+/// Stage the install card is in.
+pub(crate) enum InstallPhase {
+    /// Waiting for the user's answer.
+    Ask,
+    /// Copying files / writing shortcuts on a background thread.
+    Busy,
+    Done,
+    Failed(String),
 }
 
 
@@ -164,6 +206,18 @@ pub struct PlayerApp {
     /// Panel positions captured when the app went into the tray, so the group
     /// reappears exactly where it was instead of at the default stack.
     pub(crate) tray_layout: Option<([Option<egui::Pos2>; dock::N_PANELS], [bool; dock::N_PANELS])>,
+    /// Remembered answer to the first-run "install this?" card.
+    pub(crate) install_choice: InstallChoice,
+    /// Whether the install card is on screen.
+    pub(crate) install_ask: bool,
+    /// "创建桌面快捷方式" / "添加到开始菜单" ticks.
+    pub(crate) install_desktop: bool,
+    pub(crate) install_startmenu: bool,
+    /// "以后不再提示" tick (portable answer for the next launch).
+    pub(crate) install_portable_tick: bool,
+    /// Stage of the card and the step text the installer thread reports.
+    pub(crate) install_phase: InstallPhase,
+    pub(crate) install_step: &'static str,
 }
 
 
@@ -244,6 +298,13 @@ impl PlayerApp {
             close_ask_remember: false,
             in_tray: false,
             tray_layout: None,
+            install_choice: InstallChoice::Ask,
+            install_ask: false,
+            install_desktop: true,
+            install_startmenu: true,
+            install_portable_tick: false,
+            install_phase: InstallPhase::Ask,
+            install_step: "",
         };
         // HD icon set: `logo.png` is the 256×256 master (title-bar texture),
         // `logo_32.png` the dedicated 32×32 render used for the window icon.
@@ -282,6 +343,12 @@ impl PlayerApp {
         // Restore the previous run's window layout (positions / docked state /
         // which panels are visible / volume) and its playlist when present.
         app.load_layout();
+        // First launch outside the install folder: offer the real install.
+        #[cfg(target_os = "windows")]
+        if install::should_prompt(app.install_choice == InstallChoice::Portable) {
+            app.install_ask = true;
+            app.install_phase = InstallPhase::Ask;
+        }
         app.last_current = app.engine.as_ref().and_then(|e| e.current_index());
         app.auto_load_lyric();
         // Auto-start the first track so the spectrum/position are live right
@@ -636,6 +703,8 @@ impl PlayerApp {
             "current": self.engine.as_ref().and_then(|e| e.current_index()),
             // What the × / taskbar close does next time.
             "close_action": self.close_action.label(),
+            // Whether the "install this?" card should come back.
+            "install_choice": self.install_choice.label(),
         });
         if let Ok(text) = serde_json::to_string(&data) {
             let _ = std::fs::write(path, text);
@@ -718,6 +787,11 @@ impl PlayerApp {
         if let Some(label) = v.get("close_action").and_then(|s| s.as_str()) {
             if let Some(a) = CloseAction::from_label(label) {
                 self.close_action = a;
+            }
+        }
+        if let Some(label) = v.get("install_choice").and_then(|s| s.as_str()) {
+            if let Some(c) = InstallChoice::from_label(label) {
+                self.install_choice = c;
             }
         }
         self.dock.restore(&pos, &docked);
@@ -933,6 +1007,25 @@ impl eframe::App for PlayerApp {
 
         // Pick up the tags/duration the background scanner found.
         self.meta.poll();
+
+        // Progress / completion of the install thread (copies ~15 MB, so it
+        // runs off the UI thread and reports here).
+        #[cfg(target_os = "windows")]
+        if matches!(self.install_phase, InstallPhase::Busy) {
+            while let Some(ev) = install::next_event() {
+                match ev {
+                    install::Event::Step(step) => self.install_step = step,
+                    install::Event::Done(Ok(())) => {
+                        self.install_phase = InstallPhase::Done;
+                        self.install_choice = InstallChoice::Installed;
+                        self.save_layout();
+                    }
+                    install::Event::Done(Err(err)) => {
+                        self.install_phase = InstallPhase::Failed(err);
+                    }
+                }
+            }
+        }
 
         // Auto-advance when the current track finishes (honours the play mode).
         if let Some(e) = self.engine.as_mut() {
