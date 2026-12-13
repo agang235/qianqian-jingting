@@ -58,7 +58,7 @@
 
 ## 运行
 
-**开箱即用**：`dist/tta-player.exe` 是仓库里已经编译好的 release 版（单文件，图标与版本信息已编进 PE 资源），双击即可运行，首次启动会问是否安装到本机。
+**开箱即用**：到 [Releases](https://github.com/agang235/qianqian-jingting/releases) 下载 `tta-player.exe`（单文件，图标与版本信息已编进 PE 资源），双击即可运行，首次启动会问是否安装到本机。自己编译的产物可以放 `dist/`（该目录不进仓库，见 `.gitignore`）。
 
 ```bash
 # 也可以自己编译
